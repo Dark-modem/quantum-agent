@@ -248,6 +248,7 @@ panel_domain_normalize() { # $1 → stdout (normalized); rc 1 = not a plain FQDN
 # ---------------------------------------------------------------------------
 print_banner() {
     [[ -t 1 ]] || return 0
+    printf '\e[2J\e[3J\e[H'   # clean slate: clear screen + scrollback, home cursor
     local c1=$'\e[1;96m' c2=$'\e[2m' c0=$'\e[0m'
     printf '%s' "$c1"
     cat <<'BANNER'
