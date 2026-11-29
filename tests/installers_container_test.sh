@@ -460,6 +460,14 @@ else
     bad "plumbing-flag skip (rc=$rc): $(echo "$out" | tail -3)"
 fi
 
+echo "== 25. quantum console: installed + stored installer + version =="
+out="$(docker exec "$CT2" bash -c '/usr/local/bin/quantum version 2>&1; test -x /etc/quantum-panel/install-panel.sh && echo STORED-OK' 2>&1)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && echo "$out" | grep -q "^quantum v" && echo "$out" | grep -q "STORED-OK"; then
+    ok "quantum console installed (+ stored installer for offline uninstall/rerun)"
+else
+    bad "quantum console (rc=?): $(echo "$out" | tail -3)"
+fi
+
 echo "== summary: $pass passed, $fail failed =="
 [ "$fail" -eq 0 ] || exit 1
 echo "installers container test PASSED"
