@@ -441,6 +441,25 @@ else
     bad "menu-driven uninstall (rc=$rc): $(echo "$out" | tail -3)"
 fi
 
+echo "== 23. menu: --menu + wrapper plumbing flags (--binary/--checksum) opens the menu =="
+out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '1
+panel.example.com
+y
+' | QUANTUM_FORCE_MENU=1 bash install-panel.sh --binary /work/nope --checksum abcd --menu 2>&1")" && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER"    && echo "$out" | grep -q "domain mode selected — panel.example.com"    && echo "$out" | grep -q "run as root"; then
+    ok "--menu overrides the plumbing flags: the one-liner path gets the menu"
+else
+    bad "--menu with plumbing flags (rc=$rc): $(echo "$out" | tail -5)"
+fi
+
+echo "== 24. menu: plumbing flags WITHOUT --menu still skip (CI determinism) =="
+out="$(docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh --binary /work/nope --checksum abcd' 2>&1)" && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "run as root"    && ! echo "$out" | grep -q "QUANTUM PANEL INSTALLER"    && ! echo "$out" | grep -q "no TTY — running quick install"; then
+    ok "plumbing flags alone keep the deterministic skip (no menu, no hint)"
+else
+    bad "plumbing-flag skip (rc=$rc): $(echo "$out" | tail -3)"
+fi
+
 echo "== summary: $pass passed, $fail failed =="
 [ "$fail" -eq 0 ] || exit 1
 echo "installers container test PASSED"
