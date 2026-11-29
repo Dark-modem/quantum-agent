@@ -1684,7 +1684,7 @@ if [[ ${ORIG_ARGC} -eq 0 ]]; then
     fi
 fi
 
-if [[ $UNINSTALL -eq 1 ]]; then panel_uninstall; exit 0; fi
+if [[ $UNINSTALL -eq 1 ]]; then need_root; panel_uninstall; exit 0; fi
 if [[ $UPGRADE -eq 1 ]]; then need_root; panel_upgrade; fi
 need_root
 if [[ $CHECK_ONLY -eq 1 ]]; then
