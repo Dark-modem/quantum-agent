@@ -90,6 +90,12 @@
 #        [--binary FILE [--checksum SHA256]] [--no-start] [--check] [--yes]
 #        [--domain panel.example.com]        # nginx + ACME reverse proxy
 #        [--uninstall | --purge] [--upgrade] [--verify-only]
+#
+#   NO arguments + a terminal (TTY) → interactive menu instead (quick /
+#   domain / uninstall / upgrade / exit; the domain is asked INSIDE the
+#   script). ANY flag skips the menu; a flag-less run without a TTY
+#   defaults to the quick install. QUANTUM_FORCE_MENU=1 drives the menu
+#   from piped stdin (tests).
 ###############################################################################
 set -euo pipefail
 export LC_ALL=C
@@ -218,6 +224,20 @@ detect_wan_iface() {
     return 0
 }
 
+# One FQDN shape for BOTH entry points (--domain flag + interactive menu):
+# plain FQDN only (lowercase, no wildcard, no underscore labels, 63-char
+# labels) — certbot webroot issuance needs a plain DNS A record anyway.
+panel_domain_normalize() { # $1 → stdout (normalized); rc 1 = not a plain FQDN
+    local d
+    d="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [[ ! "$d" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+        return 1
+    fi
+    [[ ${#d} -le 253 ]] || return 1
+    printf '%s' "$d"
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
@@ -228,8 +248,9 @@ UNINSTALL=0 PURGE=0 UPGRADE=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT="74
 DOMAIN="" DOMAIN_OK=0
 UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
 
-usage() { sed -n '2,93p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,99p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
+ORIG_ARGC=$#   # the interactive menu opens ONLY for a flag-less invocation
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --port)           PORT="${2:-}"; shift 2;;
@@ -264,13 +285,8 @@ fi
 COUNT_SET=$(( ${PASSWORD:+1} + ${PASSWORD_FILE:+1} + GENERATE ))
 [[ $COUNT_SET -le 1 ]] || die "use only one of --password / --password-file / --generate-password"
 if [[ -n "$DOMAIN" ]]; then
-    # plain FQDN only (lowercase, no wildcard, no underscore labels, 63-char
-    # labels): certbot webroot issuance needs a plain DNS A record anyway
-    DOMAIN="$(printf '%s' "$DOMAIN" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    if [[ ! "$DOMAIN" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
-        die "--domain wants a plain FQDN like panel.example.com (got: '$DOMAIN')"
-    fi
-    [[ ${#DOMAIN} -le 253 ]] || die "--domain too long (max 253 chars)"
+    DOMAIN="$(panel_domain_normalize "$DOMAIN")" \
+        || die "--domain wants a plain FQDN like panel.example.com (got: '$DOMAIN')"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1531,6 +1547,144 @@ Manual hardening recommendations (NOT applied by this installer — decide delib
 NOTES
     return 0
 }
+
+# ---------------------------------------------------------------------------
+# Interactive menu front-end — the HUMAN-facing flow. ANY argument skips it
+# (flags win: deterministic for automation); a flag-less run in a terminal
+# gets the menu, a flag-less run WITHOUT a terminal defaults to the quick
+# install (today's behavior).
+# stdin discipline (`bash <(curl …)` vs `curl … | bash`): stdin is read ONLY
+# when it is a real TTY (process substitution keeps the TTY on stdin) —
+# under a `curl | bash` pipe stdin IS the script text and must never be
+# eaten, so input comes from /dev/tty there, or the run degrades to the
+# default quick install. QUANTUM_FORCE_MENU=1 (tests) deliberately reads
+# piped stdin to drive the menu without a pty.
+# ---------------------------------------------------------------------------
+menu_read() { # prompt → MENU_REPLY (trimmed); rc 0 = a line was read
+    local prompt="$1" line=""
+    if [[ ${QUANTUM_FORCE_MENU:-0} == 1 || -t 0 ]]; then
+        printf '%s' "$prompt"
+        IFS= read -r line || return 1
+    elif [[ -r /dev/tty && -w /dev/tty ]]; then
+        printf '%s' "$prompt" >/dev/tty 2>/dev/null || return 1
+        IFS= read -r line </dev/tty 2>/dev/null || return 1
+    else
+        return 1
+    fi
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    MENU_REPLY="$line"
+    return 0
+}
+
+menu_confirm() { # prompt → rc 0 = yes, rc 1 = no (default N); EOF = abort
+    local prompt="$1"
+    menu_read "$prompt" || die "menu: input ended (EOF) — aborting"
+    case "${MENU_REPLY,,}" in
+        y|yes) return 0 ;;
+        *)     return 1 ;;
+    esac
+}
+
+menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
+    local d ip host_ips
+    while :; do
+        menu_read "  domain (FQDN, e.g. panel.example.com; empty = back): " \
+            || die "menu: input ended (EOF) — aborting"
+        d="$MENU_REPLY"
+        if [[ -z "$d" ]]; then
+            info "menu: back"
+            return 1
+        fi
+        local nd
+        nd="$(panel_domain_normalize "$d")" \
+            || { warn "menu: '${d}' is not a valid FQDN — expected like panel.example.com"; continue; }
+        d="$nd"
+        # DNS pre-check: ACME issuance fails for a name that does not resolve
+        # to THIS host — say so loudly BEFORE the install starts
+        host_ips="$(trun 10 hostname -I 2>/dev/null || true)"
+        if have getent; then
+            ip="$(trun 10 getent hosts "$d" 2>/dev/null | awk '{print $1; exit}' || true)"
+            if [[ -z "$ip" ]]; then
+                warn "menu: DNS — '${d}' does not resolve yet; Let's Encrypt (ACME) WILL FAIL until its A/AAAA record points at this server"
+                menu_confirm "  continue with '${d}' anyway? [y/N]: " || { info "menu: back to the domain prompt"; continue; }
+            elif ! printf ' %s ' "${host_ips:-}" | grep -qF " ${ip} "; then
+                warn "menu: DNS — '${d}' resolves to ${ip}, which is NOT one of this host's addresses (${host_ips:-unknown}); Let's Encrypt (ACME) WILL FAIL"
+                menu_confirm "  continue with '${d}' anyway? [y/N]: " || { info "menu: back to the domain prompt"; continue; }
+            fi
+        else
+            warn "menu: getent unavailable — DNS pre-check skipped (ACME may fail if DNS is wrong)"
+        fi
+        DOMAIN="$d"
+        info "menu: domain mode selected — ${DOMAIN} (nginx + Let's Encrypt on 443)"
+        return 0
+    done
+}
+
+run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
+    # colors only on a real terminal — FORCE_MENU test runs stay greppable
+    local c_box="" c_hi="" c_dim="" c_off="" rb=""
+    if [[ -t 1 ]]; then
+        c_box=$'\e[1;36m' c_hi=$'\e[1;32m' c_dim=$'\e[2m' c_off=$'\e[0m'
+    fi
+    local installed=0 iver="" default_choice=1 choice=""
+    if [[ -f "$UNIT" || -x "$BIN" ]]; then
+        installed=1
+        iver="$(trun 10 "$BIN" version 2>/dev/null | head -1 || true)"
+        default_choice=4
+    fi
+    printf -v rb '─%.0s' {1..64}
+    printf '%s┌%s┐%s\n' "$c_box" "$rb" "$c_off"
+    printf '%s│  QUANTUM PANEL INSTALLER%*s│%s\n' "$c_box" 39 '' "$c_off"
+    printf '%s└%s┘%s\n' "$c_box" "$rb" "$c_off"
+    while :; do
+        if [[ $installed -eq 1 ]]; then
+            printf '%s  already installed: %s%s\n' "$c_hi" "${iver:-version unknown}" "$c_off"
+            printf '%s  (1 = reinstall/repair; pressing Enter preselects 4 = upgrade)%s\n' "$c_dim" "$c_off"
+        fi
+        printf "  %s1%s) Install panel — quick (IP access: self-signed TLS, port %s)\n" "$c_hi" "$c_off" "$TLS_PORT"
+        printf "  %s2%s) Install panel — domain mode (nginx + Let's Encrypt on 443)\n" "$c_hi" "$c_off"
+        printf "  %s3%s) Uninstall / purge\n" "$c_hi" "$c_off"
+        printf "  %s4%s) Upgrade (existing install)\n" "$c_hi" "$c_off"
+        printf "  %s0%s) Exit\n" "$c_hi" "$c_off"
+        if ! menu_read "  choose [default ${default_choice}]: "; then
+            if [[ ${QUANTUM_FORCE_MENU:-0} == 1 ]]; then
+                info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
+                return 1
+            fi
+            die "menu: input ended (EOF) — aborting"
+        fi
+        choice="$MENU_REPLY"
+        [[ -z "$choice" ]] && choice="$default_choice"
+        case "$choice" in
+            1) info "menu: quick install (IP access, self-signed TLS on port ${TLS_PORT})"; return 0 ;;
+            2) if menu_domain_prompt; then return 0; fi ;;
+            3) if menu_confirm "  purge data too (panel.json, /var/lib/quantum-panel, certs)? [y/N]: "; then PURGE=1; fi
+               UNINSTALL=1
+               info "menu: uninstall selected (data $([[ $PURGE -eq 1 ]] && echo PURGED || echo KEPT))"; return 0 ;;
+            4) if [[ $installed -eq 1 ]]; then
+                   info "menu: upgrade selected"; UPGRADE=1; return 0
+               else
+                   warn "menu: no existing install — pick 1 (quick) or 2 (domain)"
+               fi ;;
+            0) info "menu: exit"; exit 0 ;;
+            *) warn "menu: unknown choice '${choice}' — pick 0-4" ;;
+        esac
+    done
+}
+
+# Menu gate: ONLY a flag-less invocation can open the menu; a real TTY
+# (stdin, or an OPENABLE /dev/tty — the -r test alone lies inside containers)
+# or QUANTUM_FORCE_MENU=1 is required. Everything else — every flag, CI,
+# curl-pipes without a terminal — runs the deterministic non-interactive
+# path exactly as before.
+if [[ ${ORIG_ARGC} -eq 0 ]]; then
+    if [[ ${QUANTUM_FORCE_MENU:-0} == 1 || -t 0 ]] || (exec 3<>/dev/tty) 2>/dev/null; then
+        run_menu || true   # rc 1 = no menu answer → default quick install
+    else
+        info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
+    fi
+fi
 
 if [[ $UNINSTALL -eq 1 ]]; then panel_uninstall; exit 0; fi
 if [[ $UPGRADE -eq 1 ]]; then need_root; panel_upgrade; fi

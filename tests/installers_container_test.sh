@@ -10,6 +10,7 @@
 #   4. full install, wrong checksum → fails at the CHECKSUM, before systemd
 #   5. full install, valid checksum → passes verification, dies at systemd
 #   6. --verify-only without --checksum → clear error
+#   7. interactive menu front-end: TTY gate, FORCE_MENU driving, flag skip
 #
 # Requires: docker CLI (docker or docker.exe) + go (to build the agent
 # binary; or pass AGENT_BIN=<prebuilt linux binary>).
@@ -386,6 +387,59 @@ else
     bad "foreign software touched or data purged without --purge"
 fi
 fi # end phase59 container branch
+
+# ---- phase59b: interactive menu front-end (flag-less, TTY-gated) ----
+# The menu opens ONLY when NO argument was passed. Input comes from stdin
+# only when it is a TTY, from /dev/tty otherwise; QUANTUM_FORCE_MENU=1 lets
+# tests drive it from piped stdin. A flag-less run without any TTY defaults
+# to the quick install; ANY flag skips the menu entirely (flags win).
+
+echo "== 18. menu: non-TTY flag-less → quick-install default (menu skipped) =="
+out="$(docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh' 2>&1)" && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "no TTY — running quick install" \
+   && echo "$out" | grep -q "run as root" && ! echo "$out" | grep -q "QUANTUM PANEL INSTALLER"; then
+    ok "flag-less non-TTY: menu skipped, quick-install default, flow reaches need_root"
+else
+    bad "non-TTY default (rc=$rc): $(echo "$out" | tail -3)"
+fi
+
+echo "== 19. menu: FORCE_MENU + piped answers → domain mode driven =="
+out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '2\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
+   && echo "$out" | grep -q "domain mode selected — panel.example.com" \
+   && echo "$out" | grep -q "run as root"; then
+    ok "FORCE_MENU + piped '2 / domain / y' drives the menu into domain mode"
+else
+    bad "FORCE_MENU domain drive (rc=$rc): $(echo "$out" | tail -5)"
+fi
+
+echo "== 20. menu: invalid FQDN → re-prompt, then accepted =="
+out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '2\nNOT_A_DOMAIN\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "not a valid FQDN" \
+   && echo "$out" | grep -q "domain mode selected — panel.example.com"; then
+    ok "invalid domain re-prompted (same FQDN rule as --domain), valid one accepted"
+else
+    bad "invalid-FQDN re-prompt (rc=$rc): $(echo "$out" | tail -5)"
+fi
+
+echo "== 21. menu: any flag skips the menu =="
+out="$(MSYS_NO_PATHCONV=1 docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh --check' 2>&1)" && rc=0 || rc=$?
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "run as root" \
+   && ! echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
+   && ! echo "$out" | grep -q "no TTY — running quick install"; then
+    ok "flags win: --check skips the menu and the no-TTY hint entirely"
+else
+    bad "flag skip (rc=$rc): $(echo "$out" | tail -3)"
+fi
+
+echo "== 22. menu: choice 3 dispatches the real uninstall flow (root) =="
+out="$(MSYS_NO_PATHCONV=1 docker exec -i "$CT" bash -c "cd /work && printf '3\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
+   && echo "$out" | grep -q "uninstall complete"; then
+    ok "menu choice 3 (purge=y) runs the real uninstall to completion"
+else
+    bad "menu-driven uninstall (rc=$rc): $(echo "$out" | tail -3)"
+fi
 
 echo "== summary: $pass passed, $fail failed =="
 [ "$fail" -eq 0 ] || exit 1
