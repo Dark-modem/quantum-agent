@@ -169,9 +169,12 @@ q_write() { # dest mode — atomic publish from stdin; skipped when identical
 }
 
 apt_install() { # pkg... — bounded, best-effort; rc 0 = installed/present
-    trun 180 apt-get update -qq >/dev/null 2>&1 || true
+    # DPkg::Lock::Timeout (Debian standard knob): WAIT for a held dpkg/apt
+    # lock instead of failing instantly (the 2026-11-30 field run lost
+    # irqbalance to exactly this race). Still bounded by trun overall.
+    trun 180 apt-get -o DPkg::Lock::Timeout=120 update -qq >/dev/null 2>&1 || true
     local out rc
-    out="$(trun 480 apt-get install -y "$@" 2>&1)" && rc=0 || rc=$?
+    out="$(trun 480 apt-get -o DPkg::Lock::Timeout=300 install -y "$@" 2>&1)" && rc=0 || rc=$?
     if [[ $rc -ne 0 ]]; then
         while IFS= read -r l; do warn "apt: $l"; done <<< "$(printf '%s\n' "$out" | tail -n 5)"
         return 1
