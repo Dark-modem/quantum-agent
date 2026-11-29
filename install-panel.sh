@@ -299,6 +299,19 @@ print_success() {
 
 print_banner
 
+# The panel keeps the UI under a base path of its own — randomBase(12) is
+# assigned at FIRST config creation (main.go) as a per-install obscurity
+# feature. The installer must REPORT it, never invent one: this reads the
+# value the panel actually wrote, falling back to the --base-path flag.
+read_panel_base() {
+    PANEL_BASE=""
+    if [[ -f "${PANEL_DIR}/panel.json" ]] && have python3; then
+        PANEL_BASE="$(GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get("base_path","") or "")' 2>/dev/null || true)"
+        PANEL_BASE="${PANEL_BASE#/}"
+    fi
+    [[ -n "$PANEL_BASE" ]] || PANEL_BASE="${BASE_PATH#/}"
+}
+
 # ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
@@ -309,6 +322,7 @@ UNINSTALL=0 PURGE=0 UPGRADE=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT="74
 DOMAIN="" DOMAIN_OK=0
 UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
 MENU_REQUESTED=0
+PANEL_BASE=""   # the UI base path the PANEL actually assigned (panel.json)
 
 usage() { sed -n '2,99p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
@@ -1439,15 +1453,29 @@ print_access_proof() {
         primary_ip="${primary_ip%%/*}"
     fi
     [[ -n "$primary_ip" ]] || primary_ip="<host>"
-    [[ -n "$BASE_PATH" ]] && bp="/${BASE_PATH#/}"
+    read_panel_base
+    local bp="" final_url=""
+    [[ -n "$PANEL_BASE" ]] && bp="/${PANEL_BASE#/}"
     if [[ $DOMAIN_OK -eq 1 ]]; then
         # the panel binds loopback only — the domain URL is the ONE that works
-        info "login URL: https://$DOMAIN${bp}/ui/"
+        final_url="https://$DOMAIN${bp}/"
+        info "login URL: ${final_url}"
         info "unreachable from your BROWSER → the PROVIDER cloud firewall (Hetzner Console → your server → Firewalls) must allow TCP 80+443"
     else
-        info "login URL: https://${primary_ip}:${TLS_PORT}${bp}/ui/"
+        final_url="https://${primary_ip}:${TLS_PORT}${bp}/"
+        info "login URL: ${final_url}"
         info "TLS certificate is SELF-SIGNED — accept the browser warning, or re-run with --domain <fqdn> for a real ACME certificate"
         info "unreachable from your BROWSER → the PROVIDER cloud firewall (Hetzner Console → your server → Firewalls) must allow TCP ${TLS_PORT}"
+    fi
+    # The random UI base path is a panel security feature — surface it, and
+    # park the final URL in a 0600 file next to the initial password so the
+    # operator cannot lose it.
+    if [[ -n "$PANEL_BASE" ]]; then
+        info "the UI base path '/${PANEL_BASE}' is a panel security feature (random per install) — bookmark the login URL above"
+    fi
+    if [[ -n "$final_url" && "$final_url" != *"<host>"* ]]; then
+        umask 077; printf '%s
+' "$final_url" > "${PANEL_DIR}/initial-login-url" 2>/dev/null || true; umask 022
     fi
     return 0
 }
@@ -1606,17 +1634,21 @@ panel_upgrade() {
 }
 
 print_final_notes() {
+    read_panel_base
+    local bp=""
+    [[ -n "$PANEL_BASE" ]] && bp="/${PANEL_BASE#/}"
     if [[ $DOMAIN_OK -eq 1 ]]; then
         quantum_fx 1
         print_success
-        info "done. Login over https://$DOMAIN/${BASE_PATH:+$BASE_PATH/} — nginx fronts the panel (loopback-only bind);"
+        info "done. Login over https://$DOMAIN${bp}/ — nginx fronts the panel (loopback-only bind);"
         info "agents enroll against https://$DOMAIN (port 443). The old https://<ip>:${TLS_PORT} URL is no longer reachable from outside."
     else
         quantum_fx 1
         print_success
-        info "done. Login over https://<host>:${TLS_PORT}${BASE_PATH:+/${BASE_PATH#/}}/ — the panel is management-only;"
+        info "done. Login over https://<host>:${TLS_PORT}${bp}/ — the panel is management-only;"
         info "agents enroll with install-agent.sh against this URL."
     fi
+    [[ -n "$PANEL_BASE" ]] && info "(the '/${PANEL_BASE}' base path is the panel's own random security path — it is normal; the full URL is saved at ${PANEL_DIR}/initial-login-url)"
     cat <<'NOTES'
 
 Manual hardening recommendations (NOT applied by this installer — decide deliberately):
