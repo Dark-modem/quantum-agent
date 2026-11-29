@@ -457,7 +457,7 @@ create_user() {
 # Hardened unit
 # ---------------------------------------------------------------------------
 write_unit() {
-    local caps=""
+    local caps="CapabilityBoundingSet="
     (( PORT < 1024 )) && caps="AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
     local tmp; tmp="$(mktemp -t quantum-panel-unit.XXXXXX)"
@@ -493,6 +493,9 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictSUIDSGID=yes
 LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
 ${caps}
 
 [Install]
@@ -541,7 +544,7 @@ tls_selfsigned_step() {
     local san="IP:${hostip},DNS:${hostn}"
     [[ "$hostip" != "127.0.0.1" ]] && san="${san},IP:127.0.0.1"
     [[ -n "$DOMAIN" ]] && san="${san},DNS:${DOMAIN}"
-    openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825 \
         -keyout "${td}/server.key" -out "${td}/server.crt" \
         -subj "/CN=${cn}" -addext "subjectAltName=${san}" >/dev/null 2>&1
     chmod 600 "${td}/server.key"; chmod 644 "${td}/server.crt"
@@ -1805,6 +1808,18 @@ if [[ ${ORIG_ARGC} -eq 0 || $MENU_REQUESTED -eq 1 ]]; then
         run_menu || true   # rc 1 = no menu answer → default quick install
     else
         info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
+    fi
+fi
+
+# Persistent install log (audit P2 #2): everything the installer says is
+# also appended here, so a failed run survives the terminal scroll. 0600 —
+# the output contains the UI base path (an obscurity secret) and URLs.
+INSTALL_LOG="/var/log/quantum-panel-install.log"
+if [[ $EUID -eq 0 ]]; then
+    umask 077; : > "$INSTALL_LOG" 2>/dev/null || INSTALL_LOG=""; umask 022
+    if [[ -n "$INSTALL_LOG" ]]; then
+        exec > >(tee -a "$INSTALL_LOG") 2>&1
+        info "install log: $INSTALL_LOG"
     fi
 fi
 
