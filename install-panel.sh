@@ -1611,6 +1611,33 @@ panel_uninstall() {
 
 # --upgrade: keep panel.json/data, replace the binary, rollback if the
 # service fails to start within 8 seconds.
+management_cli_step() {
+    # the `quantum` management console (menu / status / self-update) plus a
+    # stored copy of THIS installer so the console's uninstall / re-run
+    # options work later WITHOUT any download. Fail-soft everywhere: under
+    # `set -e` a standalone `A && B` whose A fails KILLS the script silently
+    # (the 2026-11-30 suite catch: installs died right after the console
+    # step), so every step here is if-guarded, and PANEL_DIR is created
+    # before the stored copy (it does not exist yet at this point in the
+    # install flow).
+    local bdir; bdir="$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)"
+    if [[ -n "$bdir" && -f "${bdir}/quantum" ]]; then
+        if install -m 0755 "${bdir}/quantum" /usr/local/bin/quantum 2>/dev/null; then
+            info "management console installed: /usr/local/bin/quantum (try: quantum)"
+        else
+            warn "could not install the quantum console (continuing)"
+        fi
+    else
+        warn "bundle lacks the quantum console — skipping it (update the bundle)"
+    fi
+    mkdir -p "$PANEL_DIR" 2>/dev/null || true
+    if install -m 0755 "$0" "${PANEL_DIR}/install-panel.sh" 2>/dev/null; then
+        info "installer stored at ${PANEL_DIR}/install-panel.sh (the console's options 5/6 use it)"
+    else
+        warn "could not store the installer copy (continuing)"
+    fi
+}
+
 panel_upgrade() {
     [[ -x "$BIN" ]] || die "--upgrade: no existing install at $BIN (run the plain installer first)"
     info "upgrading quantum-panel — panel.json, credentials and data are KEPT"
@@ -1628,6 +1655,7 @@ panel_upgrade() {
     li="$(sha256sum "$BIN" 2>/dev/null | awk '{print $1}')"
     [[ "$li" == "$new" ]] || die "installed-binary hash mismatch (RUNBOOK-FIXES 31): $li != $new"
     info "installed-binary hash verified"
+    management_cli_step
     if command -v systemctl >/dev/null 2>&1; then
         systemctl restart quantum-panel.service 2>/dev/null || true
         local waited=0
@@ -1833,6 +1861,7 @@ if [[ $CHECK_ONLY -eq 1 ]]; then
 fi
 info "installing quantum-panel (arch $(arch_tag), version ${VERSION})${DOMAIN:+ — domain mode: $DOMAIN}"
 install_binary
+management_cli_step
 # Binary + checksum verified (fetch_binary dies on mismatch BEFORE this
 # point): only NOW do we require systemd for the unit/service work.
 need_systemd

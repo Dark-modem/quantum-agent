@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+###############################################################################
+# quantum — management CLI for the INSTALLED Quantum panel (2026-11-30)
+#
+#   quantum            → interactive menu
+#   quantum status     → service/version/URLs/cert, no menu
+#   quantum update     → check GitHub for a newer release and self-update
+#                        (runs the official one-liner; it upgrades the panel
+#                        binary AND refreshes this script + the stored
+#                        installer, then shows the installer menu)
+#   quantum version    → print this script's version
+#
+# Everything here is READ-ONLY unless you choose an action in the menu.
+# Every binary call is timeout-bounded; the menu never breaks on a command
+# failure (no set -e).
+###############################################################################
+set -uo pipefail
+export LC_ALL=C
+
+SCRIPT_NAME="quantum"
+QUANTUM_VERSION="v1.0.0-alpha.8"
+REPO="Dark-modem/quantum-panel"
+INSTALL_SH_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
+PANEL_DIR="/etc/quantum-panel"
+BIN="/usr/local/bin/quantum-panel"
+PANEL_UNIT="quantum-panel.service"
+STORED_INSTALLER="${PANEL_DIR}/install-panel.sh"
+LOGIN_URL_FILE="${PANEL_DIR}/initial-login-url"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+trun() { timeout --kill-after=5 "$1" "${@:2}"; }
+info()  { printf '[ quantum ] %s\n' "$*"; }
+warn()  { printf '[ quantum ] WARN: %s\n' "$*" >&2; }
+
+# --- TTY-only presentation -------------------------------------------------
+if [[ -t 1 ]]; then
+    C_HI=$'\e[1;32m' C_BOX=$'\e[1;96m' C_DIM=$'\e[2m' C_OFF=$'\e[0m'
+else
+    C_HI="" C_BOX="" C_DIM="" C_OFF=""
+fi
+
+menu_read() { # prompt → MENU_REPLY; rc 1 = no line (non-TTY / EOF)
+    local prompt="$1" line=""
+    if [[ -t 0 ]]; then
+        printf '%s' "$prompt"
+        IFS= read -r line || return 1
+    elif [[ -r /dev/tty && -w /dev/tty ]] && (exec 3<>/dev/tty) 2>/dev/null; then
+        printf '%s' "$prompt" >/dev/tty 2>/dev/null || return 1
+        IFS= read -r line </dev/tty 2>/dev/null || return 1
+    else
+        return 1
+    fi
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    MENU_REPLY="$line"
+    return 0
+}
+
+print_banner() {
+    [[ -t 1 ]] || return 0
+    printf '\e[2J\e[3J\e[H'
+    printf '%s  ┌──────────────────────────────────────────────┐%s\n' "$C_BOX" "$C_OFF"
+    printf '%s  │   QUANTUM  —  MANAGEMENT CONSOLE             │%s\n' "$C_BOX" "$C_OFF"
+    printf '%s  └──────────────────────────────────────────────┘%s\n\n' "$C_BOX" "$C_OFF"
+}
+
+not_installed() {
+    warn "the panel is not installed on this machine ($BIN missing)"
+    info "install it with:  bash <(curl -fsSL $INSTALL_SH_URL)"
+    exit 1
+}
+
+panel_version() {
+    trun 10 "$BIN" version 2>/dev/null | head -1 || true
+}
+
+panel_base() {
+    if have python3 && [[ -f "${PANEL_DIR}/panel.json" ]]; then
+        GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get("base_path","") or "")' 2>/dev/null || true
+    fi
+}
+
+login_url() {
+    if [[ -s "$LOGIN_URL_FILE" ]]; then
+        trun 5 head -1 "$LOGIN_URL_FILE" 2>/dev/null || true
+    else
+        local base tls
+        base="$(panel_base)"
+        tls="$(GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.environ["GRE_PANEL_DIR"]+"/panel.json")).get("tls_port",7443))' 2>/dev/null || echo 7443)"
+        [[ -n "$base" ]] && printf 'https://<host>:%s/%s/\n' "$tls" "$base"
+    fi
+}
+
+do_status() {
+    print_banner
+    local state ver base url cert
+    state="$(trun 10 systemctl is-active "$PANEL_UNIT" 2>/dev/null || echo unknown)"
+    ver="$(panel_version)"
+    printf '%sService:%s %s\n' "$C_HI" "$C_OFF" "$state"
+    printf '%sPanel:%s   %s\n' "$C_HI" "$C_OFF" "${ver:-version unknown}"
+    url="$(login_url)"
+    [[ -n "$url" ]] && printf '%sLogin:%s   %s\n' "$C_HI" "$C_OFF" "$url"
+    base="$(panel_base)"
+    [[ -n "$base" ]] && printf '%sUI path:%s /%s (the panel base path — a per-install security feature)\n' "$C_HI" "$C_OFF" "$base"
+    if [[ -f "/etc/letsencrypt/live" ]] && ls /etc/letsencrypt/live/*/cert.pem >/dev/null 2>&1; then
+        cert="$(trun 10 openssl x509 -enddate -noout -in "$(ls /etc/letsencrypt/live/*/cert.pem 2>/dev/null | head -1)" 2>/dev/null | cut -d= -f2 || true)"
+        [[ -n "$cert" ]] && printf '%sCert:%s    ACME certificate — expires %s\n' "$C_HI" "$C_OFF" "$cert"
+    else
+        printf '%sCert:%s    self-signed (IP mode) — run the installer menu → 1 for a real ACME certificate\n' "$C_HI" "$C_OFF"
+    fi
+}
+
+do_update() {
+    local latest own
+    info "checking GitHub for a newer release…"
+    latest="$(trun 20 curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
+        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+    if [[ ! "$latest" =~ ^v[0-9] ]]; then
+        warn "could not resolve the newest release (network?) — nothing was changed"
+        return 1
+    fi
+    own="$QUANTUM_VERSION"
+    if [[ "$latest" == "$own" ]]; then
+        info "already up to date ($own) — nothing to do"
+        return 0
+    fi
+    info "updating: $own → $latest (the official one-liner runs; it upgrades the panel and refreshes this script)"
+    trun 900 bash -c "curl -fsSL '$INSTALL_SH_URL' | bash" || true
+    info "update run finished — re-check with: quantum status"
+}
+
+do_uninstall() {
+    if menu_read "${C_DIM}  purge data too (panel.json, state, certs)? [y/N]: ${C_OFF}"; then
+        [[ "${MENU_REPLY,,}" == y* ]] && exec bash "$STORED_INSTALLER" --purge
+    fi
+    exec bash "$STORED_INSTALLER" --uninstall
+}
+
+main_menu() {
+    local installed=0
+    [[ -x "$BIN" ]] && installed=1
+    [[ $installed -eq 0 ]] && not_installed
+    local rb choice
+    printf -v rb '─%.0s' {1..46}
+    while :; do
+        print_banner
+        printf '%s  %s%s%s\n' "$C_BOX" "$rb" "$C_BOX" "$C_OFF"
+        printf "  %s1%s) Status (service, version, URLs, certificate)\n" "$C_HI" "$C_OFF"
+        printf "  %s2%s) Update — check GitHub and self-update\n" "$C_HI" "$C_OFF"
+        printf "  %s3%s) Restart the panel service\n" "$C_HI" "$C_OFF"
+        printf "  %s4%s) Live logs (journalctl -f, Ctrl+C to stop)\n" "$C_HI" "$C_OFF"
+        printf "  %s5%s) Re-run the installer menu (domain mode, etc.)\n" "$C_HI" "$C_OFF"
+        printf "  %s6%s) Uninstall / purge\n" "$C_HI" "$C_OFF"
+        printf "  %s0%s) Exit\n" "$C_HI" "$C_OFF"
+        printf '%s  %s%s%s\n' "$C_BOX" "$rb" "$C_BOX" "$C_OFF"
+        if ! menu_read "  choose: "; then
+            info "no TTY — use: quantum status | update | version"
+            exit 0
+        fi
+        choice="$MENU_REPLY"
+        case "$choice" in
+            1) do_status; menu_read "${C_DIM}  [Enter] back…${C_OFF}" || true ;;
+            2) do_update;  menu_read "${C_DIM}  [Enter] back…${C_OFF}" || true ;;
+            3) trun 30 systemctl restart "$PANEL_UNIT" \
+                   && info "panel restarted" || warn "restart failed — check: systemctl status $PANEL_UNIT"
+               menu_read "${C_DIM}  [Enter] back…${C_OFF}" || true ;;
+            4) trun 900 bash -c "journalctl -u $PANEL_UNIT -f --no-pager" || true ;;
+            5) if [[ -x "$STORED_INSTALLER" ]]; then exec bash "$STORED_INSTALLER" --menu
+               else trun 900 bash -c "curl -fsSL '$INSTALL_SH_URL' | bash" || true; fi ;;
+            6) do_uninstall ;;
+            0) printf '\e[2J\e[3J\e[H'; exit 0 ;;
+            *) warn "unknown choice '${choice}' — pick 0-6" ;;
+        esac
+    done
+}
+
+case "${1:-}" in
+    status)  [[ -x "$BIN" ]] || not_installed; do_status ;;
+    update)  [[ -x "$BIN" ]] || not_installed; do_update ;;
+    version) printf '%s %s\n' "$SCRIPT_NAME" "$QUANTUM_VERSION" ;;
+    menu|"") main_menu ;;
+    -h|--help) sed -n '2,20p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//' ;;
+    *) warn "unknown command '${1}' — use: quantum (menu) | status | update | version"; exit 2 ;;
+esac
