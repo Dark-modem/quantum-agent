@@ -1212,7 +1212,7 @@ fw_allow_tag() { # spec tag — ONE tagged allow; nothing else
     local status
     status="$(trun 15 ufw status 2>/dev/null || true)"
     if [[ "$status" == *"Status: inactive"* ]]; then
-        warn "ufw installed but inactive — NOT enabling it (enable deliberately, with the SSH door verified first); open ${spec} manually if needed"
+        warn "ufw installed but inactive — the OS firewall is not filtering the panel port; nothing was added (this installer never enables ufw). If the panel is unreachable from your BROWSER, the blocker is at the PROVIDER level (e.g. Hetzner Console → your server → Firewalls): allow TCP ${spec%%/*} (and 80+443 in --domain mode)"
         return 0
     fi
     if trun 15 ufw status 2>/dev/null | grep -q "${spec}"; then
@@ -1308,6 +1308,51 @@ verify() {
         fi
     fi
     [[ $ok -eq 1 ]] && info "VERIFY: OK" || { warn "VERIFY: problems above"; return 1; }
+
+    # Field feedback (alpha.1 real server): VERIFY OK alone does not prove the
+    # panel is reachable from OUTSIDE — prove the actual bind here and print
+    # the EXACT login URL(s), so an unreachable browser reads as the PROVIDER
+    # cloud firewall, not as "the installer is broken".
+    print_access_proof
+    return 0
+}
+
+# Reachability proof + exact URLs — additive OUTPUT only: never enables or
+# changes anything, never fails (every probe is trun-bounded and tolerated
+# absent), so it cannot alter verify()'s outcome.
+print_access_proof() {
+    # (a) the real listener lines — the honest proof of the public bind
+    if have ss; then
+        local listeners=""
+        listeners="$(trun 10 ss -tlnp 2>/dev/null | grep -E ":${TLS_PORT}|:${PORT}" || true)"
+        if [[ -n "$listeners" ]]; then
+            info "listening now (the actual bind):"
+            printf '%s\n' "$listeners" | sed 's/^/    /'
+        else
+            info "no listener on :${TLS_PORT}/:${PORT} visible to ss yet"
+        fi
+    fi
+    # (b) the exact login URL: the primary IP of the WAN interface, falling
+    # back to the literal <host> placeholder when detection fails (never an
+    # invented address)
+    local wan primary_ip="" bp=""
+    wan="$(detect_wan_iface)"
+    if [[ -n "$wan" ]]; then
+        primary_ip="$(trun 10 ip -4 addr show "$wan" 2>/dev/null | awk '/inet /{print $2; exit}' || true)"
+        primary_ip="${primary_ip%%/*}"
+    fi
+    [[ -n "$primary_ip" ]] || primary_ip="<host>"
+    [[ -n "$BASE_PATH" ]] && bp="/${BASE_PATH#/}"
+    if [[ $DOMAIN_OK -eq 1 ]]; then
+        # the panel binds loopback only — the domain URL is the ONE that works
+        info "login URL: https://$DOMAIN${bp}/ui/"
+        info "unreachable from your BROWSER → the PROVIDER cloud firewall (Hetzner Console → your server → Firewalls) must allow TCP 80+443"
+    else
+        info "login URL: https://${primary_ip}:${TLS_PORT}${bp}/ui/"
+        info "TLS certificate is SELF-SIGNED — accept the browser warning, or re-run with --domain <fqdn> for a real ACME certificate"
+        info "unreachable from your BROWSER → the PROVIDER cloud firewall (Hetzner Console → your server → Firewalls) must allow TCP ${TLS_PORT}"
+    fi
+    return 0
 }
 
 check_install() {
