@@ -609,6 +609,24 @@ maxretry = 5
 bantime = 1h
 findtime = 10m
 JAIL
+    # self-lockout guard (2026-11-30 field incident): whitelist the SSH
+    # session that is INSTALLING (+ loopback), so mistyped passwords from
+    # THIS session can never trigger a ban while the operator is still
+    # setting the box up. SSH_CLIENT is dropped by sudo's env_reset, so the
+    # fallback is `who am i` (Ubuntu appends the origin IP for ssh logins;
+    # a provider-console run has neither — the guard just skips, and
+    # nothing here is fatal). Other IPs keep the full brute-force jail.
+    local myip=""
+    if [[ -n "${SSH_CLIENT:-}" ]]; then
+        myip="${SSH_CLIENT%% *}"
+    else
+        myip="$(who am i 2>/dev/null | sed -n 's/.*(\([^)]*\))$/\1/p' | awk 'NR==1{print $1}')"
+    fi
+    if [[ -n "$myip" && "$myip" != *"("* ]] \
+        && ! grep -q "ignoreip = .*${myip}\$" "$F2B_JAIL" 2>/dev/null; then
+        printf '\n# operator install session (additive; %s)\nignoreip = 127.0.0.1/8 %s\n' "$(date -u +%Y-%m-%d)" "$myip" >> "$F2B_JAIL"
+        info "fail2ban: this session's IP whitelisted ($myip) — mistyped passwords from HERE cannot lock you out"
+    fi
     trun 15 systemctl enable --now fail2ban >/dev/null 2>&1 || warn "fail2ban enable failed — check: systemctl status fail2ban"
     trun 20 fail2ban-client reload >/dev/null 2>&1 || true
     info "fail2ban sshd jail active (systemd backend, port = ssh)"
