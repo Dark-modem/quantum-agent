@@ -404,17 +404,17 @@ else
 fi
 
 echo "== 19. menu: FORCE_MENU + piped answers → domain mode driven =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '2\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
+out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '1\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
    && echo "$out" | grep -q "domain mode selected — panel.example.com" \
    && echo "$out" | grep -q "run as root"; then
-    ok "FORCE_MENU + piped '2 / domain / y' drives the menu into domain mode"
+    ok "FORCE_MENU + piped '1 / domain / y' drives the menu into domain mode"
 else
     bad "FORCE_MENU domain drive (rc=$rc): $(echo "$out" | tail -5)"
 fi
 
 echo "== 20. menu: invalid FQDN → re-prompt, then accepted =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '2\nNOT_A_DOMAIN\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
+out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '1\nNOT_A_DOMAIN\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "not a valid FQDN" \
    && echo "$out" | grep -q "domain mode selected — panel.example.com"; then
     ok "invalid domain re-prompted (same FQDN rule as --domain), valid one accepted"
@@ -432,11 +432,11 @@ else
     bad "flag skip (rc=$rc): $(echo "$out" | tail -3)"
 fi
 
-echo "== 22. menu: choice 3 dispatches the real uninstall flow (root) =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -i "$CT" bash -c "cd /work && printf '3\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
+echo "== 22. menu: choice 2 dispatches the real uninstall flow (root) =="
+out="$(MSYS_NO_PATHCONV=1 docker exec -i "$CT" bash -c "cd /work && printf '2\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
 if [ "$rc" -eq 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
    && echo "$out" | grep -q "uninstall complete"; then
-    ok "menu choice 3 (purge=y) runs the real uninstall to completion"
+    ok "menu choice 2 (purge=y) runs the real uninstall to completion"
 else
     bad "menu-driven uninstall (rc=$rc): $(echo "$out" | tail -3)"
 fi

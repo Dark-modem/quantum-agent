@@ -91,11 +91,11 @@
 #        [--domain panel.example.com]        # nginx + ACME reverse proxy
 #        [--uninstall | --purge] [--upgrade] [--verify-only]
 #
-#   NO arguments + a terminal (TTY) → interactive menu instead (quick /
-#   domain / uninstall / upgrade / exit; the domain is asked INSIDE the
-#   script). ANY flag skips the menu; a flag-less run without a TTY
-#   defaults to the quick install. QUANTUM_FORCE_MENU=1 drives the menu
-#   from piped stdin (tests).
+#   NO arguments + a terminal (TTY) → interactive menu instead (domain /
+#   uninstall / upgrade / exit; the domain is asked INSIDE the script).
+#   ANY flag skips the menu; a flag-less run without a TTY defaults to
+#   the quick install. QUANTUM_FORCE_MENU=1 drives the menu from piped
+#   stdin (tests).
 ###############################################################################
 set -euo pipefail
 export LC_ALL=C
@@ -1631,7 +1631,7 @@ run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
     if [[ -f "$UNIT" || -x "$BIN" ]]; then
         installed=1
         iver="$(trun 10 "$BIN" version 2>/dev/null | head -1 || true)"
-        default_choice=4
+        default_choice=3
     fi
     printf -v rb '─%.0s' {1..64}
     printf '%s┌%s┐%s\n' "$c_box" "$rb" "$c_off"
@@ -1640,12 +1640,11 @@ run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
     while :; do
         if [[ $installed -eq 1 ]]; then
             printf '%s  already installed: %s%s\n' "$c_hi" "${iver:-version unknown}" "$c_off"
-            printf '%s  (1 = reinstall/repair; pressing Enter preselects 4 = upgrade)%s\n' "$c_dim" "$c_off"
+            printf '%s  (1 = reinstall/repair in domain mode; Enter preselects 3 = upgrade)%s\n' "$c_dim" "$c_off"
         fi
-        printf "  %s1%s) Install panel — quick (IP access: self-signed TLS, port %s)\n" "$c_hi" "$c_off" "$TLS_PORT"
-        printf "  %s2%s) Install panel — domain mode (nginx + Let's Encrypt on 443)\n" "$c_hi" "$c_off"
-        printf "  %s3%s) Uninstall / purge\n" "$c_hi" "$c_off"
-        printf "  %s4%s) Upgrade (existing install)\n" "$c_hi" "$c_off"
+        printf "  %s1%s) Install panel — domain mode (nginx + Let's Encrypt on 443) — prompts for the domain\n" "$c_hi" "$c_off"
+        printf "  %s2%s) Uninstall / purge\n" "$c_hi" "$c_off"
+        printf "  %s3%s) Upgrade (existing install)\n" "$c_hi" "$c_off"
         printf "  %s0%s) Exit\n" "$c_hi" "$c_off"
         if ! menu_read "  choose [default ${default_choice}]: "; then
             if [[ ${QUANTUM_FORCE_MENU:-0} == 1 ]]; then
@@ -1657,18 +1656,17 @@ run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
         choice="$MENU_REPLY"
         [[ -z "$choice" ]] && choice="$default_choice"
         case "$choice" in
-            1) info "menu: quick install (IP access, self-signed TLS on port ${TLS_PORT})"; return 0 ;;
-            2) if menu_domain_prompt; then return 0; fi ;;
-            3) if menu_confirm "  purge data too (panel.json, /var/lib/quantum-panel, certs)? [y/N]: "; then PURGE=1; fi
+            1) if menu_domain_prompt; then return 0; fi ;;
+            2) if menu_confirm "  purge data too (panel.json, /var/lib/quantum-panel, certs)? [y/N]: "; then PURGE=1; fi
                UNINSTALL=1
                info "menu: uninstall selected (data $([[ $PURGE -eq 1 ]] && echo PURGED || echo KEPT))"; return 0 ;;
-            4) if [[ $installed -eq 1 ]]; then
+            3) if [[ $installed -eq 1 ]]; then
                    info "menu: upgrade selected"; UPGRADE=1; return 0
                else
-                   warn "menu: no existing install — pick 1 (quick) or 2 (domain)"
+                   warn "menu: no existing install — pick 1 (domain install)"
                fi ;;
             0) info "menu: exit"; exit 0 ;;
-            *) warn "menu: unknown choice '${choice}' — pick 0-4" ;;
+            *) warn "menu: unknown choice '${choice}' — pick 0-3" ;;
         esac
     done
 }
