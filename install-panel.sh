@@ -14,6 +14,47 @@
 #      declared port, never a policy change (safe-apply discipline: the
 #      panel port is one allow, SSH stays untouched)
 #   5. verifies: service active, HTTPS answers, login URL printed
+#   6. applies ADDITIVE host hardening ported from the reviewed node suite
+#      (setup.sh v14.2): BBR+fq sysctls with per-key read-back verification
+#      (sysctl -p <file>, never `sysctl --system`), conntrack 524288/131072
+#      (nf_conntrack + tcp_bbr loaded first), socket buffers, systemd fd
+#      limits (DefaultLimitNOFILE/NPROC appended only when absent + unit
+#      LimitNOFILE/LimitNPROC/TasksMax), a 2GB swapfile ONLY on <=2GB RAM
+#      hosts with no swap, fail2ban sshd jail (systemd backend, port=ssh),
+#      unattended-upgrades, irqbalance, and a oneshot quantum-tuner.service
+#      (THP madvise; CAKE only when NO root qdisc exists — never replaces
+#      one; MSS clamp on mangle OUTPUT v4+v6 scoped to the WAN interface —
+#      never INPUT, the xt_TCPMSS hook check rejects it there).
+#   7. (--domain FQDN) puts the panel behind a hardened nginx reverse proxy
+#      with a real ACME certificate:
+#        - panel.json bind_host=127.0.0.1 → the panel binds loopback only
+#        - /etc/nginx/sites-available/quantum-panel.conf (+ symlink):
+#          80 → ACME challenge location + 301 https; 443 ssl http2 →
+#          proxy_pass http://127.0.0.1:<panel-port> with Host/X-Real-IP/
+#          X-Forwarded-For/X-Forwarded-Proto/X-Forwarded-Host + WebSocket
+#          Upgrade headers, client_max_body_size 50M, proxy_read/send
+#          timeout 3600s, TLSv1.2/1.3, server_tokens off, gzip level 5
+#        - ACME webroot /var/www/acme (www-data); issuance with
+#          `certbot certonly --webroot` — NEVER the certbot-nginx plugin
+#          (it rewrites vhosts it does not own)
+#        - a renewal deploy hook (reload-only) + renewal-conf webroot check
+#        - an ssl_reject_handshake catch-all ONLY when no other config
+#          declares default_server (checked first; additive only)
+#        - TRUSTED_PROXY_IPS=127.0.0.1 via
+#          /etc/systemd/system/quantum-panel.service.d/trusted-proxy.conf
+#        - tagged 80/443 firewall allows (additive, ufw-active only)
+#      Failed issuance FAILS SOFT: the exact certbot error is printed, the
+#      panel stays reachable in IP mode (https://<ip>:<tls-port>), and the
+#      installer exits non-zero only when nginx itself cannot serve.
+#      Without --domain everything behaves exactly as before (self-signed
+#      TLS on the public bind). nginx -t gates EVERY change; on failure the
+#      installer restores its own files and leaves the pre-existing nginx
+#      config intact.
+#
+#   NOT done here (deliberate — SSH lockout prevention): this installer
+#   never moves the SSH port, never disables password authentication and
+#   never writes sshd configuration. A short manual-hardening block is
+#   printed at the end instead.
 #
 # The panel is MANAGEMENT-ONLY: it never sits in the tunnel data path, and
 # every tunnel keeps running when this process dies. It therefore gets the
@@ -34,6 +75,8 @@
 #     ProtectControlGroups=yes, RestrictAddressFamilies AF_INET/AF_INET6/
 #     AF_UNIX, LockPersonality=yes, RestrictSUIDSGID=yes
 #   - AmbientCapabilities=CAP_NET_BIND_SERVICE ONLY when --port < 1024
+#   - LimitNOFILE=2097152, LimitNPROC=1048576, TasksMax=infinity (the
+#     panel fronts every agent WSS + UI session)
 #
 # Secrets: the admin password is read from a file or generated; it is
 # stored ONLY in the panel's own config (hashed) and, when generated, in
@@ -45,6 +88,14 @@
 #        [--username admin] (--password-file FILE | --password '...' |
 #         [--generate-password]) [--version latest|vX.Y.Z]
 #        [--binary FILE [--checksum SHA256]] [--no-start] [--check] [--yes]
+#        [--domain panel.example.com]        # nginx + ACME reverse proxy
+#        [--uninstall | --purge] [--upgrade] [--verify-only]
+#
+#   NO arguments + a terminal (TTY) → interactive menu instead (domain /
+#   uninstall / upgrade / exit; the domain is asked INSIDE the script).
+#   ANY flag skips the menu; a flag-less run without a TTY defaults to
+#   the quick install. QUANTUM_FORCE_MENU=1 drives the menu from piped
+#   stdin (tests).
 ###############################################################################
 set -euo pipefail
 export LC_ALL=C
@@ -59,6 +110,23 @@ PANEL_DIR="/etc/quantum-panel"
 STATE_DIR="/var/lib/quantum-panel"
 LOG_TAG="quantum-install-panel"
 
+# --- domain mode (empty = classic IP mode; behavior unchanged) ---
+NGINX_SITE="/etc/nginx/sites-available/quantum-panel.conf"
+NGINX_ENABLED="/etc/nginx/sites-enabled/quantum-panel.conf"
+CATCHALL_SITE="/etc/nginx/sites-available/quantum-panel-catchall.conf"
+CATCHALL_ENABLED="/etc/nginx/sites-enabled/quantum-panel-catchall.conf"
+ACME_WEBROOT="/var/www/acme"
+TRUSTED_PROXY_DROPIN="/etc/systemd/system/quantum-panel.service.d/trusted-proxy.conf"
+RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/quantum-panel-reload.sh"
+# --- host hardening (additive files, all quantum-tagged names) ---
+SYSCTL_CONF="/etc/sysctl.d/99-quantum-panel.conf"
+SYSCTL_SWAP_CONF="/etc/sysctl.d/99-quantum-panel-swap.conf"
+MODULES_CONF="/etc/modules-load.d/quantum-panel.conf"
+TUNER_SCRIPT="/usr/local/bin/quantum-panel-tuner.sh"
+TUNER_UNIT="/etc/systemd/system/quantum-tuner.service"
+F2B_JAIL="/etc/fail2ban/jail.d/quantum-sshd.local"
+SWAP_FILE="/swapfile-quantum-panel"
+
 info()  { printf '[ %s ] %s\n' "$LOG_TAG" "$*"; }
 warn()  { printf '[ %s ] WARN: %s\n' "$LOG_TAG" "$*" >&2; }
 die()   { printf '[ %s ] ERROR: %s\n' "$LOG_TAG" "$*" >&2; exit 1; }
@@ -69,15 +137,120 @@ need_root()  { [[ $EUID -eq 0 ]] || die "run as root: sudo bash $SCRIPT_NAME ...
 need_systemd() { have systemctl || die "systemd is required"; }
 
 # ---------------------------------------------------------------------------
+# Safe-write helpers (quantum-linux-installer-safety: q_backup_file before
+# every write, atomic publish via same-directory mv, no churn on re-runs)
+# ---------------------------------------------------------------------------
+q_backup_file() { # file — timestamped .quantum-bak beside the file; keep 5
+    local f="$1" ts old oldf
+    [[ -f "$f" ]] || return 0
+    ts="$(date +%Y%m%d%H%M%S)"
+    cp -a "$f" "${f}.quantum-bak-${ts}" 2>/dev/null || return 0
+    info "backup: ${f}.quantum-bak-${ts}"
+    old="$(ls -1t "${f}".quantum-bak-* 2>/dev/null | tail -n +6)" || old=""
+    if [[ -n "$old" ]]; then
+        while IFS= read -r oldf; do rm -f "$oldf" 2>/dev/null || true; done <<< "$old"
+    fi
+    return 0
+}
+
+q_write() { # dest mode — atomic publish from stdin; skipped when identical
+    local dest="$1" mode="${2:-0644}" tmp
+    mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+    tmp="$(mktemp "$(dirname "$dest")/.quantum-new.XXXXXX")" || return 1
+    cat > "$tmp" || { rm -f "$tmp"; return 1; }
+    if [[ -f "$dest" ]] && cmp -s "$tmp" "$dest"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    chmod "$mode" "$tmp" 2>/dev/null || true
+    q_backup_file "$dest"
+    mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+apt_install() { # pkg... — bounded, best-effort; rc 0 = installed/present
+    trun 180 apt-get update -qq >/dev/null 2>&1 || true
+    local out rc
+    out="$(trun 480 apt-get install -y "$@" 2>&1)" && rc=0 || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        while IFS= read -r l; do warn "apt: $l"; done <<< "$(printf '%s\n' "$out" | tail -n 5)"
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# [14.6]+[14.14] ported sysctl helper: apply ONE drop-in (`sysctl -p <file>`
+# — this file only, NEVER `sysctl --system`) and READ EVERY KEY BACK.
+# Integer values compare numerically; anything sysctl refuses to write is
+# logged, nothing is silent. A rejected key or a mismatch comes back as a
+# non-zero rc (callers decide warn vs fail).
+# ---------------------------------------------------------------------------
+apply_sysctl_file() { # file
+    local file="$1" failed=0 line l key want got sysctl_err
+    [[ -f "$file" ]] || { warn "sysctl drop-in missing: $file"; return 1; }
+    sysctl_err="$(trun 30 sysctl -p "$file" 2>&1 >/dev/null)" || failed=1
+    if [[ -n "$sysctl_err" ]]; then
+        while IFS= read -r l; do warn "sysctl: $l"; done <<< "$sysctl_err"
+        failed=1
+    fi
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+        key="${line%%=*}"
+        want="${line#*=}"
+        key="$(printf '%s' "$key" | trun 5 xargs)"
+        want="$(printf '%s' "$want" | trun 5 xargs)"
+        [[ -n "$key" ]] || continue
+        got="$(trun 10 sysctl -n "$key" 2>/dev/null | trun 5 xargs || true)"
+        if [[ "$want" =~ ^-?[0-9]+$ && "$got" =~ ^-?[0-9]+$ ]]; then
+            [[ "$want" -eq "$got" ]] && continue
+        else
+            [[ "$got" == "$want" ]] && continue
+        fi
+        warn "sysctl $key: wanted '${want}', kernel reports '${got:-<unset>}'"
+        failed=1
+    done < "$file"
+    return "$failed"
+}
+
+detect_wan_iface() {
+    local iface
+    iface="$(trun 10 ip route show default 2>/dev/null | awk '/default/{print $5; exit}')" || iface=""
+    if [[ -z "$iface" ]]; then
+        iface="$(trun 10 ip -brief link show up 2>/dev/null | awk '/^(eth|en|ens|enp)/{print $1; exit}')" || iface=""
+    fi
+    if [[ -n "$iface" ]]; then printf '%s' "$iface"; fi
+    return 0
+}
+
+# One FQDN shape for BOTH entry points (--domain flag + interactive menu):
+# plain FQDN only (lowercase, no wildcard, no underscore labels, 63-char
+# labels) — certbot webroot issuance needs a plain DNS A record anyway.
+panel_domain_normalize() { # $1 → stdout (normalized); rc 1 = not a plain FQDN
+    local d
+    d="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    if [[ ! "$d" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+        return 1
+    fi
+    [[ ${#d} -le 253 ]] || return 1
+    printf '%s' "$d"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
 PORT="7777" BASE_PATH="" USERNAME="admin"
 PASSWORD="" PASSWORD_FILE="" GENERATE=0
 VERSION="latest" BINARY="" CHECKSUM="" REPLACED_BINARY=0
 UNINSTALL=0 PURGE=0 UPGRADE=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT="7443" SERVER_NAME=""
+DOMAIN="" DOMAIN_OK=0
+UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
 
-usage() { sed -n '2,44p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,99p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
+ORIG_ARGC=$#   # the interactive menu opens ONLY for a flag-less invocation
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --port)           PORT="${2:-}"; shift 2;;
@@ -91,6 +264,7 @@ while [[ $# -gt 0 ]]; do
         --version)        VERSION="${2:-}"; shift 2;;
         --binary)         BINARY="${2:-}"; shift 2;;
         --checksum)       CHECKSUM="${2:-}"; shift 2;;
+        --domain)         DOMAIN="${2:-}"; shift 2;;
         --no-start)       NO_START=1; shift;;
         --check)          CHECK_ONLY=1; shift;;
         --verify-only)    VERIFY_ONLY=1; shift;;
@@ -110,6 +284,10 @@ fi
 [[ -n "$BINARY" && -z "$CHECKSUM" ]] && die "--binary requires --checksum SHA256 (or a .sha256 sidecar)"
 COUNT_SET=$(( ${PASSWORD:+1} + ${PASSWORD_FILE:+1} + GENERATE ))
 [[ $COUNT_SET -le 1 ]] || die "use only one of --password / --password-file / --generate-password"
+if [[ -n "$DOMAIN" ]]; then
+    DOMAIN="$(panel_domain_normalize "$DOMAIN")" \
+        || die "--domain wants a plain FQDN like panel.example.com (got: '$DOMAIN')"
+fi
 
 # ---------------------------------------------------------------------------
 # Binary acquisition (same discipline as install-agent.sh)
@@ -205,7 +383,7 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
     local tmp; tmp="$(mktemp -t quantum-panel-unit.XXXXXX)"
     trap 'rm -f "$tmp"' RETURN
     cat > "$tmp" <<UNIT
-# managed by install-panel.sh (phase1/hardening) — edits belong in the installer
+# managed by install-panel.sh (phase59/installer-v2) — edits belong in the installer
 [Unit]
 Description=Quantum panel (management only — never in the data path)
 After=network-online.target
@@ -219,6 +397,9 @@ Environment=GRE_PANEL_DIR=${PANEL_DIR}
 ExecStart=${BIN}
 Restart=on-failure
 RestartSec=5
+LimitNOFILE=2097152
+LimitNPROC=1048576
+TasksMax=infinity
 
 # --- hardening: the panel is management-only, so it gets the full sandbox ---
 NoNewPrivileges=yes
@@ -243,7 +424,8 @@ UNIT
         [[ -f "$UNIT" ]] && cp -a "$UNIT" "${UNIT}.bak"
         install -m 0644 "$tmp" "$UNIT"
         trun 15 systemctl daemon-reload
-        info "wrote hardened unit $UNIT (sandbox: strict)"
+        UNIT_CHANGED=1
+        info "wrote hardened unit $UNIT (sandbox: strict, LimitNOFILE=2097152)"
     fi
 }
 
@@ -254,6 +436,8 @@ tls_selfsigned_step() {
     # HTTPS from the FIRST start: the panel serves <configDir>/tls/server.crt
     # + server.key on TLSPort (default 7443) via startHTTPSListener. Without
     # a cert it would only bind localhost HTTP (upstream behavior).
+    # In --domain mode this certificate stays as the fallback for IP access
+    # (and is what keeps the panel reachable when ACME issuance fails).
     local td="${PANEL_DIR}/tls"
     if [[ -s "${td}/server.crt" && -s "${td}/server.key" ]]; then
         info "TLS certificate already present (${td})"
@@ -264,6 +448,7 @@ tls_selfsigned_step() {
     mkdir -p "$td"; chmod 700 "$td"
     local cn="quantum-panel"
     [[ -n "$SERVER_NAME" ]] && cn="$SERVER_NAME"
+    [[ -n "$DOMAIN" ]] && cn="$DOMAIN"
     # IP SANs are mandatory (Go ≥1.15 ignores the CN): agents enrolling by
     # IP or from this very host must be able to verify the certificate
     # (RUNBOOK-FIXES item 8 — fresh HTTPS enroll failed with CN-only certs).
@@ -275,6 +460,7 @@ tls_selfsigned_step() {
     # (found in the ubuntu:24.04 container test, OpenSSL 3.0.13).
     local san="IP:${hostip},DNS:${hostn}"
     [[ "$hostip" != "127.0.0.1" ]] && san="${san},IP:127.0.0.1"
+    [[ -n "$DOMAIN" ]] && san="${san},DNS:${DOMAIN}"
     openssl req -x509 -newkey rsa:2048 -nodes -days 825 \
         -keyout "${td}/server.key" -out "${td}/server.crt" \
         -subj "/CN=${cn}" -addext "subjectAltName=${san}" >/dev/null 2>&1
@@ -361,18 +547,711 @@ PY
 }
 
 # ---------------------------------------------------------------------------
-# Firewall: additive, tagged, declared port only
+# Host hardening — ported from the reviewed node suite (setup.sh v14.2),
+# adapted for a PANEL box. Everything is ADDITIVE: no firewall policy
+# changes, no sshd edits, pre-existing directives are kept.
 # ---------------------------------------------------------------------------
-firewall_step() {
-    if ! have ufw; then warn "ufw not present; open ${PORT}/tcp in your firewall manually"; return 0; fi
-    local status; status="$(trun 15 ufw status 2>/dev/null || true)"
-    if [[ "$status" == *"Status: inactive"* ]]; then
-        warn "ufw installed but inactive — panel port NOT opened (enable ufw deliberately, with the SSH door verified first)"
+swap_step() {
+    local mem_kb swap_kb
+    mem_kb="$(trun 5 awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)" || mem_kb=0
+    swap_kb="$(trun 5 awk '/^SwapTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)" || swap_kb=0
+    mem_kb="${mem_kb:-0}"; swap_kb="${swap_kb:-0}"
+    if [[ "$swap_kb" -gt 0 ]]; then
+        info "swap already present (${swap_kb} kB) — nothing to do"
         return 0
     fi
-    trun 30 ufw status 2>/dev/null | grep -q "${TLS_PORT}/tcp" && { info "panel HTTPS port already allowed"; return 0; }
-    trun 30 ufw allow "${TLS_PORT}/tcp" comment "quantum:installer:panel" >/dev/null
-    info "panel HTTPS port open: ${TLS_PORT}/tcp (tagged quantum:installer:panel)"
+    if [[ -e "$SWAP_FILE" ]] || grep -qs "$SWAP_FILE" /etc/fstab 2>/dev/null; then
+        info "quantum swapfile already provisioned — nothing to do"
+        return 0
+    fi
+    if [[ "$mem_kb" -le 0 || "$mem_kb" -gt 2097151 ]]; then
+        info "RAM ${mem_kb} kB > 2GB — no swapfile (a panel box keeps its RAM)"
+        return 0
+    fi
+    info "low-RAM host (${mem_kb} kB, no swap) — creating a 2GB swapfile at $SWAP_FILE"
+    if ! trun 120 fallocate -l 2G "$SWAP_FILE" 2>/dev/null; then
+        trun 300 dd if=/dev/zero of="$SWAP_FILE" bs=1M count=2048 status=none 2>/dev/null \
+            || { warn "swapfile creation failed — skipping swap"; rm -f "$SWAP_FILE" 2>/dev/null || true; return 0; }
+    fi
+    chmod 600 "$SWAP_FILE" 2>/dev/null || true
+    trun 30 mkswap "$SWAP_FILE" >/dev/null 2>&1 \
+        || { warn "mkswap failed — skipping swap"; rm -f "$SWAP_FILE"; return 0; }
+    if trun 15 swapon "$SWAP_FILE" 2>/dev/null; then
+        grep -q "$SWAP_FILE" /etc/fstab 2>/dev/null || printf '%s none swap sw 0 0\n' "$SWAP_FILE" >> /etc/fstab
+        q_write "$SYSCTL_SWAP_CONF" 0644 <<'SWP'
+# quantum-panel: low-RAM box swap behavior
+vm.swappiness = 10
+SWP
+        apply_sysctl_file "$SYSCTL_SWAP_CONF" || warn "vm.swappiness did not stick — see warnings above"
+        info "swap active: $SWAP_FILE (2GB, swappiness 10)"
+    else
+        warn "swapon refused (container/VM restriction?) — removing the unused swapfile"
+        rm -f "$SWAP_FILE"
+    fi
+    return 0
+}
+
+fail2ban_step() {
+    if ! have fail2ban-client; then
+        info "fail2ban missing — installing (apt-get)"
+        apt_install fail2ban || warn "fail2ban could not be installed — SSH brute-force protection NOT enabled"
+    fi
+    have fail2ban-client || return 0
+    # sshd jail ONLY: systemd backend (reads the journal, no file juggling),
+    # port = ssh (resolves the CURRENT ssh port from /etc/services — this
+    # installer never moves SSH or hardcodes a port).
+    q_write "$F2B_JAIL" 0644 <<'JAIL'
+[sshd]
+enabled = true
+backend = systemd
+port = ssh
+maxretry = 5
+bantime = 1h
+findtime = 10m
+JAIL
+    trun 15 systemctl enable --now fail2ban >/dev/null 2>&1 || warn "fail2ban enable failed — check: systemctl status fail2ban"
+    trun 20 fail2ban-client reload >/dev/null 2>&1 || true
+    info "fail2ban sshd jail active (systemd backend, port = ssh)"
+    return 0
+}
+
+unattended_step() {
+    if ! have unattended-upgrade; then
+        info "unattended-upgrades missing — installing (apt-get)"
+        apt_install unattended-upgrades || warn "unattended-upgrades unavailable — automatic security patches NOT enabled"
+    fi
+    have unattended-upgrade || return 0
+    # enable automatic security updates — but an operator's explicit "0"
+    # in an existing 20auto-upgrades is left untouched (additive-only)
+    if [[ ! -f /etc/apt/apt.conf.d/20auto-upgrades ]]; then
+        q_write /etc/apt/apt.conf.d/20auto-upgrades 0644 <<'APT'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT
+        info "unattended-upgrades enabled (20auto-upgrades written)"
+    elif grep -q 'Unattended-Upgrade "1"' /etc/apt/apt.conf.d/20auto-upgrades 2>/dev/null; then
+        info "unattended-upgrades already enabled"
+    else
+        warn "20auto-upgrades exists with Unattended-Upgrade disabled — left untouched (additive-only)"
+    fi
+    trun 15 systemctl enable --now unattended-upgrades >/dev/null 2>&1 || warn "unattended-upgrades.service enable failed"
+    return 0
+}
+
+irqbalance_step() {
+    if ! have irqbalance; then
+        info "irqbalance missing — installing (apt-get)"
+        apt_install irqbalance || warn "irqbalance unavailable — skipped"
+    fi
+    have irqbalance || return 0
+    trun 15 systemctl enable --now irqbalance >/dev/null 2>&1 || true
+    info "irqbalance enabled"
+    return 0
+}
+
+emit_tuner() {
+    # @DEV@ is the WAN interface baked as a FALLBACK; the script re-detects
+    # the default route at every boot (interface names change).
+    sed "s|@DEV@|${WAN_IFACE:-}|g" <<'TUNER'
+#!/usr/bin/env bash
+# quantum-panel-tuner — boot-time runtime tuning (written by install-panel.sh).
+# ADDITIVE-ONLY discipline: never deletes an existing root qdisc, never
+# touches INPUT (xt_TCPMSS rejects the MSS clamp there anyway), never
+# flushes anything.
+DEV="$(ip route show default 2>/dev/null | awk '/default/{print $5; exit}')"
+if [ -z "$DEV" ]; then DEV="@DEV@"; fi
+[ -n "$DEV" ] || exit 0
+
+# THP via sysfs (NOT sysctl): madvise avoids latency spikes on a service box
+if [ -w /sys/kernel/mm/transparent_hugepage/enabled ]; then
+    echo madvise > /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true
+fi
+
+# CAKE qdisc — applied ONLY when NO root qdisc exists on the WAN interface;
+# an operator's own qdisc is never replaced (additive-only).
+if command -v tc >/dev/null 2>&1 && ip link show dev "$DEV" >/dev/null 2>&1; then
+    if tc qdisc show dev "$DEV" 2>/dev/null | grep -q '^qdisc '; then
+        logger -t quantum-tuner "root qdisc already present on $DEV — CAKE skipped (additive-only)"
+    else
+        tc qdisc add dev "$DEV" root cake unlimited diffserv3 triple-isolate nat ack-filter rtt 100ms 2>/dev/null || true
+        if tc qdisc show dev "$DEV" 2>/dev/null | grep -q 'qdisc cake'; then
+            logger -t quantum-tuner "CAKE active on $DEV (unlimited)"
+        else
+            logger -t quantum-tuner "CAKE NOT active on $DEV — check: tc qdisc show dev $DEV"
+        fi
+    fi
+fi
+
+# MSS clamp on mangle OUTPUT, v4+v6, scoped to the WAN interface (-C then -A
+# keeps it idempotent). NEVER INPUT (xt_TCPMSS: clamping is valid only on
+# FORWARD/OUTPUT/POSTROUTING) and never FORWARD (a panel box forwards nothing).
+for tool in iptables ip6tables; do
+    command -v "$tool" >/dev/null 2>&1 || continue
+    "$tool" -t mangle -C OUTPUT -o "$DEV" -p tcp --tcp-flags SYN,RST SYN -m comment --comment "quantum:installer:mss-clamp" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null \
+      || "$tool" -t mangle -A OUTPUT -o "$DEV" -p tcp --tcp-flags SYN,RST SYN -m comment --comment "quantum:installer:mss-clamp" -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
+done
+
+logger -t quantum-tuner "quantum-panel-tuner applied (dev=$DEV)"
+TUNER
+}
+
+tuner_step() {
+    emit_tuner | q_write "$TUNER_SCRIPT" 0755 || die "could not write $TUNER_SCRIPT"
+    q_write "$TUNER_UNIT" 0644 <<'TUNIT'
+[Unit]
+Description=Quantum panel runtime tuner (THP madvise, CAKE-if-empty, MSS clamp OUTPUT)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/quantum-panel-tuner.sh
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+TUNIT
+    trun 15 systemctl daemon-reload >/dev/null 2>&1 || true
+    # enable --now runs the oneshot immediately: the clamp/THP apply live
+    trun 15 systemctl enable --now quantum-tuner.service >/dev/null 2>&1 \
+        || warn "quantum-tuner.service enable failed — the tuner will not run at boot"
+    info "runtime tuner installed: quantum-tuner.service (THP madvise, CAKE only when no root qdisc, MSS clamp OUTPUT v4+v6)"
+    return 0
+}
+
+limits_conf_edit() { # file — append DefaultLimit* ONLY when absent (additive-only)
+    local f="$1" add=""
+    [[ -r "$f" ]] || { warn "systemd config not readable: $f — fd limits skipped there"; return 0; }
+    grep -q '^DefaultLimitNOFILE=' "$f" 2>/dev/null || add+="DefaultLimitNOFILE=2097152"$'\n'
+    grep -q '^DefaultLimitNPROC=' "$f" 2>/dev/null || add+="DefaultLimitNPROC=1048576"$'\n'
+    if [[ -z "$add" ]]; then
+        info "systemd fd limits already set in $f (pre-existing values kept)"
+        return 0
+    fi
+    local tmp; tmp="$(mktemp "$(dirname "$f")/.quantum-limits.XXXXXX")" || return 0
+    { cat "$f"; printf '%s' "$add"; } > "$tmp" || { rm -f "$tmp"; return 0; }
+    q_backup_file "$f"
+    mv -f "$tmp" "$f" || { rm -f "$tmp"; return 0; }
+    info "appended DefaultLimitNOFILE/NPROC to $f"
+    return 0
+}
+
+hardening_step() {
+    info "host hardening: BBR+fq sysctls (read-back verified), conntrack 524288/131072, fd limits, swap-if-low-RAM, fail2ban, unattended-upgrades, irqbalance, tuner"
+
+    # conntrack + bbr must be loadable BEFORE the sysctl drop-in is applied,
+    # else every net.netfilter key and the bbr cc read back as missing
+    q_write "$MODULES_CONF" 0644 <<'MODS'
+# quantum-panel: conntrack sizing + BBR congestion control need these loaded
+nf_conntrack
+tcp_bbr
+MODS
+    trun 15 modprobe nf_conntrack 2>/dev/null || true
+    trun 15 modprobe tcp_bbr 2>/dev/null || true
+
+    # ONE network drop-in, applied per-file with per-key read-back.
+    # Never `sysctl --system`. Adapted from setup.sh v14.2 for a panel box:
+    # no ip_forward (the panel never forwards), no accept_ra=0 (a panel box
+    # may rely on SLAAC), IPv6 stays enabled.
+    q_write "$SYSCTL_CONF" 0644 <<'SYS'
+# /etc/sysctl.d/99-quantum-panel.conf — Quantum panel host tuning
+# Ported from the reviewed node suite (setup.sh v14.2), adapted for a
+# management-only host. One source of truth per key; applied with
+# `sysctl -p <this file>` + read-back, never `sysctl --system`.
+
+# --- SYN-flood guard ---
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_max_syn_backlog = 65536
+net.ipv4.tcp_synack_retries = 2
+
+# --- core socket buffers / backlog ---
+net.core.rmem_max = 33554432
+net.core.wmem_max = 33554432
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.core.netdev_max_backlog = 30000
+net.core.somaxconn = 32768
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 6000
+net.core.default_qdisc = fq
+net.core.rps_sock_flow_entries = 32768
+
+# --- congestion control: BBR (+ fq above) ---
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_ecn = 2
+net.ipv4.tcp_ecn_fallback = 1
+
+# --- TCP buffers & connection behavior ---
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_moderate_rcvbuf = 1
+net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_fastopen_blackhole_timeout_sec = 60
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 600
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 3
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_abort_on_overflow = 0
+net.ipv4.tcp_retries2 = 8
+net.ipv4.tcp_reordering = 3
+net.ipv4.tcp_max_orphans = 65536
+net.ipv4.tcp_orphan_retries = 3
+net.ipv4.tcp_frto = 2
+net.ipv4.tcp_thin_linear_timeouts = 1
+net.ipv4.tcp_syn_retries = 2
+net.ipv4.tcp_max_tw_buckets = 262144
+net.ipv4.tcp_tw_reuse = 1
+
+# --- PMTUD ---
+net.ipv4.ip_no_pmtu_disc = 0
+
+# --- security / ICMP ---
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+
+# --- UDP ---
+net.ipv4.udp_mem = 65536 131072 262144
+net.ipv4.udp_rmem_min = 8192
+net.ipv4.udp_wmem_min = 8192
+
+# --- conntrack (nf_conntrack loaded via /etc/modules-load.d/quantum-panel.conf) ---
+net.netfilter.nf_conntrack_max = 524288
+net.netfilter.nf_conntrack_buckets = 131072
+net.netfilter.nf_conntrack_tcp_timeout_established = 600
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 15
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 15
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 20
+net.netfilter.nf_conntrack_udp_timeout = 120
+net.netfilter.nf_conntrack_udp_timeout_stream = 180
+net.netfilter.nf_conntrack_icmp_timeout = 30
+net.netfilter.nf_conntrack_tcp_be_liberal = 1
+net.netfilter.nf_conntrack_tcp_loose = 1
+
+# --- IPv6 stays ENABLED ---
+net.ipv6.conf.all.disable_ipv6 = 0
+net.ipv6.conf.default.disable_ipv6 = 0
+
+# --- VM ---
+vm.dirty_ratio = 10
+vm.dirty_background_ratio = 5
+vm.vfs_cache_pressure = 50
+vm.overcommit_memory = 0
+vm.max_map_count = 262144
+
+# --- fs limits ---
+fs.file-max = 2097152
+fs.nr_open = 2097152
+fs.aio-max-nr = 1048576
+SYS
+    if apply_sysctl_file "$SYSCTL_CONF"; then
+        info "network sysctls applied and read back cleanly"
+    else
+        warn "one or more sysctl keys did not stick — see warnings above (the drop-in re-applies at boot)"
+    fi
+
+    limits_conf_edit /etc/systemd/system.conf
+    limits_conf_edit /etc/systemd/user.conf
+    # [14.6] re-exec systemd AFTER the sysctls so the raised fs.nr_open is
+    # visible when DefaultLimitNOFILE is evaluated for service starts
+    trun 20 systemctl daemon-reexec >/dev/null 2>&1 || true
+
+    swap_step
+    fail2ban_step
+    unattended_step
+    irqbalance_step
+    tuner_step
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Domain mode: nginx reverse proxy + ACME certificate (additive-only)
+# ---------------------------------------------------------------------------
+nginx_test_config() {
+    have nginx || return 1
+    local out rc
+    out="$(trun 30 nginx -t 2>&1)" && rc=0 || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        while IFS= read -r l; do warn "nginx -t: $l"; done <<< "$out"
+        return 1
+    fi
+    return 0
+}
+
+emit_vhost() { # $1 = phase: 1 = port-80 ONLY (no cert yet — no 443 block at
+    # all, so nginx -t passes before issuance), 2 = full (80 redirect + 443)
+    local phase="$1" redirect_block ipv6_80 ipv6_443
+    ipv6_80="# (no IPv6 on this host)"
+    ipv6_443="# (no IPv6 on this host)"
+    if [[ -f /proc/net/if_inet6 ]]; then
+        ipv6_80="listen [::]:80;"
+        ipv6_443="listen [::]:443 ssl http2;"
+    fi
+    if [[ "$phase" == "2" ]]; then
+        redirect_block="    location / { return 301 https://\$host\$request_uri; }"
+    else
+        # 443 is not serving yet (no certificate): keep port 80 neutral — a
+        # redirect would send visitors to a dead port
+        redirect_block="    location / { return 404; }"
+    fi
+    sed -e "s|@DOMAIN@|$DOMAIN|g" \
+        -e "s|@PANEL_PORT@|$PORT|g" \
+        -e "s|@IPV6_80@|$ipv6_80|" \
+        -e "s|@REDIRECT@|$redirect_block|" <<'NGX80'
+# /etc/nginx/sites-available/quantum-panel.conf — written by install-panel.sh
+# (phase59/installer-v2). Re-run the installer with the same --domain to
+# regenerate. This file owns ONLY the panel domain; other sites are never
+# touched, and nginx.conf is never rewritten.
+server {
+    listen 80;
+    @IPV6_80@
+    server_name @DOMAIN@;
+
+    # ACME HTTP-01 challenges (certbot --webroot /var/www/acme)
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/acme;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+@REDIRECT@
+}
+NGX80
+    if [[ "$phase" == "2" ]]; then
+        sed -e "s|@DOMAIN@|$DOMAIN|g" \
+            -e "s|@PANEL_PORT@|$PORT|g" \
+            -e "s|@IPV6_443@|$ipv6_443|" <<'NGX443'
+
+server {
+    listen 443 ssl http2;
+    @IPV6_443@
+    server_name @DOMAIN@;
+
+    # ACME certificate (webroot issuance; renewals reload nginx via the
+    # deploy hook in /etc/letsencrypt/renewal-hooks/deploy/)
+    ssl_certificate     /etc/letsencrypt/live/@DOMAIN@/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/@DOMAIN@/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    # a UNIQUE zone name: another site's `shared:SSL:<size>` must never conflict
+    ssl_session_cache   shared:quantum_panel_ssl:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    server_tokens off;
+    keepalive_timeout 75s;
+
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/json application/javascript
+               text/xml application/xml application/xml+rss text/javascript
+               image/svg+xml;
+
+    client_max_body_size 50M;
+
+    proxy_http_version 1.1;
+    proxy_connect_timeout 10s;
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+
+    location / {
+        proxy_pass http://127.0.0.1:@PANEL_PORT@;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+        # WebSocket Upgrade for the terminal + realtime telemetry
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+NGX443
+    fi
+}
+
+emit_catchall() {
+    local ipv6_80="# (no IPv6 on this host)" ipv6_443="# (no IPv6 on this host)"
+    if [[ -f /proc/net/if_inet6 ]]; then
+        ipv6_80="listen [::]:80 default_server;"
+        ipv6_443="listen [::]:443 ssl default_server;"
+    fi
+    sed -e "s|@IPV6_80@|$ipv6_80|" -e "s|@IPV6_443@|$ipv6_443|" <<'CAT'
+# /etc/nginx/sites-available/quantum-panel-catchall.conf — written by
+# install-panel.sh. Deployed ONLY when no other config declares
+# default_server (checked first; this file is never a source of conflict).
+# Unknown Host on :80 → close without a response; unknown SNI on :443 →
+# abort the handshake inside the SNI callback (no certificate involved).
+server {
+    listen 80 default_server;
+    @IPV6_80@
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 443 ssl default_server;
+    @IPV6_443@
+    server_name _;
+    ssl_reject_handshake on;
+}
+CAT
+}
+
+domain_step() {
+    # ---------------- pre-flight: nothing has been changed yet ----------------
+    if ! have nginx; then
+        info "nginx missing — installing (apt-get)"
+        apt_install nginx || true
+    fi
+    if ! have nginx; then
+        die "domain mode: nginx could not be installed — cannot front the panel; NOTHING was changed"
+    fi
+    if ! grep -qs 'include /etc/nginx/sites-enabled' /etc/nginx/nginx.conf; then
+        warn "this nginx.conf does not include /etc/nginx/sites-enabled — the vhost below may never load (non-Debian layout?)"
+    fi
+
+    local cert_dir="/etc/letsencrypt/live/$DOMAIN"
+    local have_cert=0
+    if [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]]; then have_cert=1; fi
+
+    # snapshot OUR OWN nginx files (never anyone else's) for the rollback path
+    local snap; snap="$(mktemp -d -t quantum-nginx-snap.XXXXXX)"
+    local had_vhost=0 had_catch=0
+    if [[ -e "$NGINX_SITE" ]]; then had_vhost=1; cp -a "$NGINX_SITE" "$snap/vhost"; fi
+    if [[ -e "$CATCHALL_SITE" ]]; then had_catch=1; cp -a "$CATCHALL_SITE" "$snap/catchall"; fi
+
+    # ---------------- webroot + vhost (phase 1 or full) + symlink ----------------
+    mkdir -p "$ACME_WEBROOT" /etc/nginx/sites-available /etc/nginx/sites-enabled
+    chown www-data:www-data "$ACME_WEBROOT" 2>/dev/null || true
+    chmod 755 "$ACME_WEBROOT" 2>/dev/null || true
+
+    if [[ $have_cert -eq 1 ]]; then
+        emit_vhost 2 | q_write "$NGINX_SITE" 0644 || die "could not write $NGINX_SITE"
+    else
+        emit_vhost 1 | q_write "$NGINX_SITE" 0644 || die "could not write $NGINX_SITE"
+    fi
+    ln -sfn "$NGINX_SITE" "$NGINX_ENABLED"
+
+    # catch-all: ONLY when no other config declares default_server (checked
+    # first — the stock Debian site declares one, and duplicates are fatal).
+    # NOTE the capital -R: sites-enabled/ entries are SYMLINKS and plain -r
+    # would never see through them (found live in the container test: the
+    # catchall collided with the stock default site and nginx -t caught it).
+    if grep -Rls 'default_server' /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null \
+        | grep -v 'quantum-panel' >/dev/null 2>&1; then
+        info "catch-all skipped: another config already declares default_server (additive-only)"
+    else
+        emit_catchall | q_write "$CATCHALL_SITE" 0644 || die "could not write $CATCHALL_SITE"
+        ln -sfn "$CATCHALL_SITE" "$CATCHALL_ENABLED"
+        info "catch-all deployed (unknown Host → 444, unknown SNI → ssl_reject_handshake)"
+    fi
+
+    # ---------------- nginx -t gate + rollback ----------------
+    if ! nginx_test_config; then
+        warn "nginx -t FAILED — restoring OUR files; your pre-existing nginx config is left intact"
+        if [[ $had_vhost -eq 1 ]]; then
+            cp -a "$snap/vhost" "$NGINX_SITE"
+            ln -sfn "$NGINX_SITE" "$NGINX_ENABLED"
+        else
+            rm -f "$NGINX_SITE" "$NGINX_ENABLED"
+        fi
+        if [[ $had_catch -eq 1 ]]; then
+            cp -a "$snap/catchall" "$CATCHALL_SITE"
+            ln -sfn "$CATCHALL_SITE" "$CATCHALL_ENABLED"
+        else
+            rm -f "$CATCHALL_SITE" "$CATCHALL_ENABLED"
+        fi
+        nginx_test_config || warn "nginx -t STILL fails after rollback — the conflict is OUTSIDE this installer's files (check: nginx -t; ls -l /etc/nginx/sites-enabled/)"
+        rm -rf "$snap"
+        die "domain mode aborted: the nginx configuration does not validate; nothing is served from our side"
+    fi
+
+    # ---------------- start-or-reload (NEVER restart a running nginx) --------
+    trun 15 systemctl enable nginx >/dev/null 2>&1 || true
+    if trun 15 systemctl is-active --quiet nginx; then
+        trun 15 systemctl reload nginx >/dev/null 2>&1 \
+            || warn "systemctl reload nginx failed — check: systemctl status nginx; nginx -t"
+    else
+        if ! trun 30 systemctl start nginx; then
+            warn "nginx could not be started — rolling back OUR files"
+            if [[ $had_vhost -eq 1 ]]; then
+                cp -a "$snap/vhost" "$NGINX_SITE"; ln -sfn "$NGINX_SITE" "$NGINX_ENABLED"
+            else
+                rm -f "$NGINX_SITE" "$NGINX_ENABLED"
+            fi
+            if [[ $had_catch -eq 1 ]]; then
+                cp -a "$snap/catchall" "$CATCHALL_SITE"; ln -sfn "$CATCHALL_SITE" "$CATCHALL_ENABLED"
+            else
+                rm -f "$CATCHALL_SITE" "$CATCHALL_ENABLED"
+            fi
+            rm -rf "$snap"
+            die "domain mode aborted: nginx would not start; the pre-existing configuration is restored"
+        fi
+        info "nginx started with our vhost"
+    fi
+
+    # ---------------- ACME issuance (fail soft on failure) ----------------
+    if ! have certbot; then
+        info "certbot missing — installing (apt-get; NOT the certbot-nginx plugin — it rewrites vhosts it does not own)"
+        apt_install certbot || true
+    fi
+    if ! have certbot; then
+        warn "certbot unavailable — NO certificate issued. The panel stays reachable in IP mode: https://<host-ip>:${TLS_PORT}"
+        warn "install certbot (apt-get install -y certbot) and re-run the installer with --domain $DOMAIN"
+        rm -rf "$snap"
+        return 1
+    fi
+    if [[ $have_cert -eq 1 ]]; then
+        info "certificate for $DOMAIN already present — skipping issuance"
+    else
+        info "issuing the ACME certificate for $DOMAIN (webroot $ACME_WEBROOT)"
+        local cb_out cb_rc
+        cb_out="$(trun 240 certbot certonly --webroot -w "$ACME_WEBROOT" -d "$DOMAIN" \
+            --non-interactive --agree-tos -m "admin@$DOMAIN" --keep-until-expiring 2>&1)" && cb_rc=0 || cb_rc=$?
+        if [[ $cb_rc -ne 0 ]]; then
+            warn "certbot FAILED (exit $cb_rc) — exact output:"
+            while IFS= read -r l; do warn "certbot: $l"; done <<< "$cb_out"
+            warn "NO certificate issued. The panel stays reachable in IP mode: https://<host-ip>:${TLS_PORT}"
+            warn "fix DNS (an A/AAAA record for $DOMAIN must reach this host on port 80) and re-run with --domain $DOMAIN"
+            rm -rf "$snap"
+            return 1
+        fi
+        info "certificate issued for $DOMAIN"
+    fi
+
+    # renewal conf must keep the webroot authenticator (certbot writes it)
+    local renew_conf="/etc/letsencrypt/renewal/$DOMAIN.conf"
+    if [[ -f "$renew_conf" ]] && grep -q 'authenticator = webroot' "$renew_conf"; then
+        info "renewal config keeps the webroot authenticator ($renew_conf)"
+    else
+        warn "renewal config missing or not webroot-based ($renew_conf) — renewals may fail; check: certbot certificates"
+    fi
+    # deploy hook: certbot runs it after EVERY renewal (reload-only, never restart)
+    q_write "$RENEW_HOOK" 0755 <<'HOOK'
+#!/bin/sh
+# quantum-panel: reload (never restart) nginx after a certificate renewal
+systemctl reload nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1 || true
+HOOK
+    info "renewal deploy hook installed: $RENEW_HOOK"
+
+    # ---------------- TLS server block (cert now exists) ----------------
+    emit_vhost 2 | q_write "$NGINX_SITE" 0644 || die "could not write $NGINX_SITE"
+    if ! nginx_test_config; then
+        warn "nginx -t FAILED after adding the TLS server block — restoring the port-80-only vhost"
+        emit_vhost 1 | q_write "$NGINX_SITE" 0644 || true
+        nginx_test_config || warn "nginx -t STILL fails after rollback — conflict outside our files"
+        trun 15 systemctl reload nginx >/dev/null 2>&1 || true
+        rm -rf "$snap"
+        die "domain mode aborted: the TLS vhost does not validate; the port-80-only vhost is restored"
+    fi
+    trun 15 systemctl reload nginx >/dev/null 2>&1 \
+        || warn "systemctl reload nginx failed — run manually: systemctl reload nginx"
+    info "vhost live: http://$DOMAIN/ → https, https://$DOMAIN/ → 127.0.0.1:${PORT} (panel)"
+
+    # ---------------- firewall: 80 + 443, additive + tagged ----------------
+    fw_allow_tag "80/tcp" "quantum:installer:panel-http"
+    fw_allow_tag "443/tcp" "quantum:installer:panel-https"
+
+    # ---------------- bind the panel to loopback (nginx fronts it) --------
+    if [[ -f "${PANEL_DIR}/panel.json" ]] && have python3; then
+        local cur
+        cur="$(GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get("bind_host",""))' 2>/dev/null || true)"
+        if [[ "$cur" == "127.0.0.1" ]]; then
+            info "panel.json already binds 127.0.0.1"
+        else
+            q_backup_file "${PANEL_DIR}/panel.json"
+            if GRE_PANEL_DIR="$PANEL_DIR" trun 20 python3 - <<'PY' >/dev/null 2>&1; then
+import json, os
+p = os.path.join(os.environ["GRE_PANEL_DIR"], "panel.json")
+cfg = json.load(open(p))
+cfg["bind_host"] = "127.0.0.1"
+json.dump(cfg, open(p, "w"), indent=2)
+PY
+                BIND_CHANGED=1
+                info "panel.json bind_host=127.0.0.1 — the panel now binds loopback only (nginx fronts it)"
+            else
+                warn "could not set panel.json bind_host — the panel keeps its public bind (defense-in-depth skipped; nginx still fronts the panel)"
+            fi
+        fi
+    else
+        warn "panel.json or python3 unavailable — bind_host not set (nginx still fronts the panel)"
+    fi
+
+    # ---------------- TRUSTED_PROXY_IPS via a systemd drop-in ----------------
+    local dropdir; dropdir="$(dirname "$TRUSTED_PROXY_DROPIN")"
+    mkdir -p "$dropdir"
+    if [[ -f "$TRUSTED_PROXY_DROPIN" ]] \
+        && [[ "$(cat "$TRUSTED_PROXY_DROPIN" 2>/dev/null)" == "[Service]
+Environment=TRUSTED_PROXY_IPS=127.0.0.1" ]]; then
+        info "trusted-proxy drop-in already current"
+    else
+        q_write "$TRUSTED_PROXY_DROPIN" 0644 <<'DROP'
+[Service]
+Environment=TRUSTED_PROXY_IPS=127.0.0.1
+DROP
+        DROPIN_CHANGED=1
+        info "TRUSTED_PROXY_IPS=127.0.0.1 set via $TRUSTED_PROXY_DROPIN (the panel trusts only the local proxy for X-Forwarded-*)"
+    fi
+    trun 15 systemctl daemon-reload >/dev/null 2>&1 || true
+
+    rm -rf "$snap"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Firewall: additive, tagged, declared port only (never a policy change)
+# ---------------------------------------------------------------------------
+fw_allow_tag() { # spec tag — ONE tagged allow; nothing else
+    local spec="$1" tag="$2"
+    if ! have ufw; then
+        warn "ufw not present — open ${spec} in your firewall manually"
+        return 0
+    fi
+    local status
+    status="$(trun 15 ufw status 2>/dev/null || true)"
+    if [[ "$status" == *"Status: inactive"* ]]; then
+        warn "ufw installed but inactive — the OS firewall is not filtering the panel port; nothing was added (this installer never enables ufw). If the panel is unreachable from your BROWSER, the blocker is at the PROVIDER level (e.g. Hetzner Console → your server → Firewalls): allow TCP ${spec%%/*} (and 80+443 in --domain mode)"
+        return 0
+    fi
+    if trun 15 ufw status 2>/dev/null | grep -q "${spec}"; then
+        info "ufw already allows ${spec}"
+        return 0
+    fi
+    if trun 30 ufw allow "$spec" comment "$tag" >/dev/null 2>&1; then
+        info "ufw allow ${spec} (tagged $tag)"
+    else
+        warn "ufw allow ${spec} failed — open it manually"
+    fi
+    return 0
+}
+
+firewall_step() {
+    if [[ $DOMAIN_OK -eq 1 ]]; then
+        # the panel binds loopback; nginx fronts 80/443 publicly
+        fw_allow_tag "80/tcp" "quantum:installer:panel-http"
+        fw_allow_tag "443/tcp" "quantum:installer:panel-https"
+        return 0
+    fi
+    fw_allow_tag "${TLS_PORT}/tcp" "quantum:installer:panel"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -390,9 +1269,12 @@ start_service() {
     fi
     # An already-running service is NOT restarted by enable --now: when the
     # binary changed this run, restart explicitly (RUNBOOK-FIXES item 4 —
-    # RC2 left the OLD process alive after installing a new binary).
-    if [[ $REPLACED_BINARY -eq 1 ]] && trun 15 systemctl is-active --quiet quantum-panel.service; then
-        info "binary changed this run — restarting the already-active service"
+    # RC2 left the OLD process alive after installing a new binary). The
+    # domain step may also have changed the unit/drop-in/bind — restart for
+    # those too so LimitNOFILE, TRUSTED_PROXY_IPS and bind_host take effect.
+    if [[ $REPLACED_BINARY -eq 1 || $RESTART_PANEL -eq 1 ]] \
+        && trun 15 systemctl is-active --quiet quantum-panel.service; then
+        info "panel service config changed this run — restarting the already-active service"
         trun 30 systemctl restart quantum-panel.service
     fi
     trun 30 systemctl enable --now quantum-panel.service >/dev/null
@@ -409,13 +1291,84 @@ verify() {
     local ok=1
     trun 15 systemctl is-active --quiet quantum-panel.service || { warn "service inactive"; ok=0; }
     # The TLS listener may take a moment; probe the declared port.
-    local probe=0
+    # Domain mode (cert OK): the panel binds LOOPBACK and nginx fronts 443,
+    # so the meaningful probes are the loopback HTTP port + nginx on 443.
+    local probe=0 probe_port="$TLS_PORT"
+    if [[ $DOMAIN_OK -eq 1 ]]; then probe_port="$PORT"; fi
+    local _attempt
     for _attempt in 1 2 3 4 5; do
-        if trun 6 bash -c "exec 3<>/dev/tcp/127.0.0.1/${TLS_PORT}" 2>/dev/null; then probe=1; break; fi
+        if trun 6 bash -c "exec 3<>/dev/tcp/127.0.0.1/${probe_port}" 2>/dev/null; then probe=1; break; fi
         sleep 1
     done
-    if [[ $probe -eq 1 ]]; then info "panel port ${TLS_PORT} answers locally"; else warn "panel port ${TLS_PORT} does not answer yet"; ok=0; fi
+    if [[ $probe -eq 1 ]]; then
+        if [[ $DOMAIN_OK -eq 1 ]]; then
+            info "panel HTTP port ${probe_port} answers locally (loopback bind, behind nginx)"
+        else
+            info "panel port ${probe_port} answers locally"
+        fi
+    else
+        warn "panel port ${probe_port} does not answer yet"
+        ok=0
+    fi
+    if [[ $DOMAIN_OK -eq 1 ]]; then
+        local ngx=0
+        for _attempt in 1 2 3; do
+            if trun 6 bash -c "exec 3<>/dev/tcp/127.0.0.1/443" 2>/dev/null; then ngx=1; break; fi
+            sleep 1
+        done
+        if [[ $ngx -eq 1 ]]; then
+            info "nginx answers on 443 (https://$DOMAIN/)"
+        else
+            warn "nginx 443 does not answer yet — check: systemctl status nginx; nginx -t"
+            ok=0
+        fi
+    fi
     [[ $ok -eq 1 ]] && info "VERIFY: OK" || { warn "VERIFY: problems above"; return 1; }
+
+    # Field feedback (alpha.1 real server): VERIFY OK alone does not prove the
+    # panel is reachable from OUTSIDE — prove the actual bind here and print
+    # the EXACT login URL(s), so an unreachable browser reads as the PROVIDER
+    # cloud firewall, not as "the installer is broken".
+    print_access_proof
+    return 0
+}
+
+# Reachability proof + exact URLs — additive OUTPUT only: never enables or
+# changes anything, never fails (every probe is trun-bounded and tolerated
+# absent), so it cannot alter verify()'s outcome.
+print_access_proof() {
+    # (a) the real listener lines — the honest proof of the public bind
+    if have ss; then
+        local listeners=""
+        listeners="$(trun 10 ss -tlnp 2>/dev/null | grep -E ":${TLS_PORT}|:${PORT}" || true)"
+        if [[ -n "$listeners" ]]; then
+            info "listening now (the actual bind):"
+            printf '%s\n' "$listeners" | sed 's/^/    /'
+        else
+            info "no listener on :${TLS_PORT}/:${PORT} visible to ss yet"
+        fi
+    fi
+    # (b) the exact login URL: the primary IP of the WAN interface, falling
+    # back to the literal <host> placeholder when detection fails (never an
+    # invented address)
+    local wan primary_ip="" bp=""
+    wan="$(detect_wan_iface)"
+    if [[ -n "$wan" ]]; then
+        primary_ip="$(trun 10 ip -4 addr show "$wan" 2>/dev/null | awk '/inet /{print $2; exit}' || true)"
+        primary_ip="${primary_ip%%/*}"
+    fi
+    [[ -n "$primary_ip" ]] || primary_ip="<host>"
+    [[ -n "$BASE_PATH" ]] && bp="/${BASE_PATH#/}"
+    if [[ $DOMAIN_OK -eq 1 ]]; then
+        # the panel binds loopback only — the domain URL is the ONE that works
+        info "login URL: https://$DOMAIN${bp}/ui/"
+        info "unreachable from your BROWSER → the PROVIDER cloud firewall (Hetzner Console → your server → Firewalls) must allow TCP 80+443"
+    else
+        info "login URL: https://${primary_ip}:${TLS_PORT}${bp}/ui/"
+        info "TLS certificate is SELF-SIGNED — accept the browser warning, or re-run with --domain <fqdn> for a real ACME certificate"
+        info "unreachable from your BROWSER → the PROVIDER cloud firewall (Hetzner Console → your server → Firewalls) must allow TCP ${TLS_PORT}"
+    fi
+    return 0
 }
 
 check_install() {
@@ -426,6 +1379,9 @@ check_install() {
         info "hardened unit present"
     else
         warn "unit missing or not hardened"
+    fi
+    if [[ -e "$NGINX_ENABLED" ]]; then
+        info "domain mode: nginx vhost present ($NGINX_ENABLED)"
     fi
     verify || true
     exit 0
@@ -475,7 +1431,8 @@ verify_binary_only() {
 if [[ $VERIFY_ONLY -eq 1 ]]; then verify_binary_only; exit 0; fi   # no root/systemd needed
 
 # --uninstall: remove ONLY what this installer created. Never touches other
-# software (a Pasarguard node on the same host, Docker, unrelated ufw rules).
+# software (a Pasarguard node on the same host, Docker, unrelated ufw rules,
+# the operator's own nginx sites).
 # phase 14 prereqs for the panel host: time sync check
 panel_prereq_step() {
     if systemctl is-active --quiet chrony 2>/dev/null || systemctl is-active --quiet chronyd 2>/dev/null; then
@@ -491,6 +1448,7 @@ panel_uninstall() {
     info "uninstalling quantum-panel (purge=$PURGE)"
     if command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now quantum-panel.service 2>/dev/null || true
+        systemctl disable --now quantum-tuner.service 2>/dev/null || true
     fi
     for f in "$UNIT" "$BIN" "${BIN}.bak"; do
         [[ -f "$f" ]] && { rm -f "$f" && info "removed $f"; }
@@ -499,17 +1457,40 @@ panel_uninstall() {
     if command -v nft >/dev/null 2>&1; then
         nft list tables 2>/dev/null | grep -q "quantum-panel" && { nft delete table "quantum-panel" 2>/dev/null && info "removed the quantum-panel nft table"; } || true
     fi
+    # additive files this installer may have created (phase59): every name is
+    # quantum-tagged; the operator's own nginx sites/sysctls are never touched
+    local ours
+    for ours in \
+        "$NGINX_ENABLED" "$NGINX_SITE" \
+        "$CATCHALL_ENABLED" "$CATCHALL_SITE" \
+        "$TRUSTED_PROXY_DROPIN" \
+        "$SYSCTL_CONF" "$SYSCTL_SWAP_CONF" \
+        "$MODULES_CONF" \
+        "$TUNER_UNIT" "$TUNER_SCRIPT" \
+        "$F2B_JAIL" \
+        "$RENEW_HOOK"; do
+        if [[ -e "$ours" ]]; then rm -f "$ours" && info "removed $ours"; fi
+    done
+    rmdir "$(dirname "$TRUSTED_PROXY_DROPIN")" 2>/dev/null || true
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi
     if [[ $PURGE -eq 1 ]]; then
         for d in "$PANEL_DIR" /var/lib/quantum-panel; do
             [[ -d "$d" ]] && { rm -rf "$d" && info "purged $d"; }
         done
+        # the swapfile is ours by name: remove it only on --purge
+        if [[ -e "$SWAP_FILE" ]] || grep -qs "$SWAP_FILE" /etc/fstab 2>/dev/null; then
+            swapoff "$SWAP_FILE" 2>/dev/null || true
+            rm -f "$SWAP_FILE"
+            q_backup_file /etc/fstab
+            sed -i '\|^'"$SWAP_FILE"'[[:space:]]|d' /etc/fstab 2>/dev/null || true
+            info "removed $SWAP_FILE + its fstab entry"
+        fi
         id "$PANEL_USER" >/dev/null 2>&1 && { userdel "$PANEL_USER" 2>/dev/null && info "removed the $PANEL_USER user"; } || true
-        info "data PURGED — panel.json, credentials, certificates, database are gone"
+        info "data PURGED — panel.json, credentials, certificates dir, database are gone (LE account state under /etc/letsencrypt is left alone)"
     else
         info "data KEPT in $PANEL_DIR (use --purge to remove)"
     fi
-    info "uninstall complete — other software was not touched"
+    info "uninstall complete — other software (incl. foreign nginx sites) was not touched"
 }
 
 # --upgrade: keep panel.json/data, replace the binary, rollback if the
@@ -543,14 +1524,174 @@ panel_upgrade() {
     exit 0
 }
 
-if [[ $UNINSTALL -eq 1 ]]; then panel_uninstall; exit 0; fi
+print_final_notes() {
+    if [[ $DOMAIN_OK -eq 1 ]]; then
+        info "done. Login over https://$DOMAIN/${BASE_PATH:+$BASE_PATH/} — nginx fronts the panel (loopback-only bind);"
+        info "agents enroll against https://$DOMAIN (port 443). The old https://<ip>:${TLS_PORT} URL is no longer reachable from outside."
+    else
+        info "done. Login over https://<host>:${TLS_PORT}${BASE_PATH:+/${BASE_PATH#/}}/ — the panel is management-only;"
+        info "agents enroll with install-agent.sh against this URL."
+    fi
+    cat <<'NOTES'
+
+Manual hardening recommendations (NOT applied by this installer — decide deliberately):
+  * SSH keys: add your public key, PROVE the key login works from a second
+    session, THEN set PasswordAuthentication no + KbdInteractiveAuthentication no
+    in a /etc/ssh/sshd_config.d/ drop-in (validate with `sshd -t` before reloading).
+  * PermitRootLogin no (or prohibit-password) — same drop-in, same care.
+  * A dedicated SSH port: change it ONLY after the new door is PROVEN reachable;
+    keep the old port listening until then, and update ufw + fail2ban to match.
+  * Enable ufw deliberately (default deny incoming) AFTER the SSH door is verified.
+  * fail2ban: this install added an sshd jail (systemd backend, port = ssh) —
+    check with: fail2ban-client status sshd
+NOTES
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Interactive menu front-end — the HUMAN-facing flow. ANY argument skips it
+# (flags win: deterministic for automation); a flag-less run in a terminal
+# gets the menu, a flag-less run WITHOUT a terminal defaults to the quick
+# install (today's behavior).
+# stdin discipline (`bash <(curl …)` vs `curl … | bash`): stdin is read ONLY
+# when it is a real TTY (process substitution keeps the TTY on stdin) —
+# under a `curl | bash` pipe stdin IS the script text and must never be
+# eaten, so input comes from /dev/tty there, or the run degrades to the
+# default quick install. QUANTUM_FORCE_MENU=1 (tests) deliberately reads
+# piped stdin to drive the menu without a pty.
+# ---------------------------------------------------------------------------
+menu_read() { # prompt → MENU_REPLY (trimmed); rc 0 = a line was read
+    local prompt="$1" line=""
+    if [[ ${QUANTUM_FORCE_MENU:-0} == 1 || -t 0 ]]; then
+        printf '%s' "$prompt"
+        IFS= read -r line || return 1
+    elif [[ -r /dev/tty && -w /dev/tty ]]; then
+        printf '%s' "$prompt" >/dev/tty 2>/dev/null || return 1
+        IFS= read -r line </dev/tty 2>/dev/null || return 1
+    else
+        return 1
+    fi
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    MENU_REPLY="$line"
+    return 0
+}
+
+menu_confirm() { # prompt → rc 0 = yes, rc 1 = no (default N); EOF = abort
+    local prompt="$1"
+    menu_read "$prompt" || die "menu: input ended (EOF) — aborting"
+    case "${MENU_REPLY,,}" in
+        y|yes) return 0 ;;
+        *)     return 1 ;;
+    esac
+}
+
+menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
+    local d ip host_ips
+    while :; do
+        menu_read "  domain (FQDN, e.g. panel.example.com; empty = back): " \
+            || die "menu: input ended (EOF) — aborting"
+        d="$MENU_REPLY"
+        if [[ -z "$d" ]]; then
+            info "menu: back"
+            return 1
+        fi
+        local nd
+        nd="$(panel_domain_normalize "$d")" \
+            || { warn "menu: '${d}' is not a valid FQDN — expected like panel.example.com"; continue; }
+        d="$nd"
+        # DNS pre-check: ACME issuance fails for a name that does not resolve
+        # to THIS host — say so loudly BEFORE the install starts
+        host_ips="$(trun 10 hostname -I 2>/dev/null || true)"
+        if have getent; then
+            ip="$(trun 10 getent hosts "$d" 2>/dev/null | awk '{print $1; exit}' || true)"
+            if [[ -z "$ip" ]]; then
+                warn "menu: DNS — '${d}' does not resolve yet; Let's Encrypt (ACME) WILL FAIL until its A/AAAA record points at this server"
+                menu_confirm "  continue with '${d}' anyway? [y/N]: " || { info "menu: back to the domain prompt"; continue; }
+            elif ! printf ' %s ' "${host_ips:-}" | grep -qF " ${ip} "; then
+                warn "menu: DNS — '${d}' resolves to ${ip}, which is NOT one of this host's addresses (${host_ips:-unknown}); Let's Encrypt (ACME) WILL FAIL"
+                menu_confirm "  continue with '${d}' anyway? [y/N]: " || { info "menu: back to the domain prompt"; continue; }
+            fi
+        else
+            warn "menu: getent unavailable — DNS pre-check skipped (ACME may fail if DNS is wrong)"
+        fi
+        DOMAIN="$d"
+        info "menu: domain mode selected — ${DOMAIN} (nginx + Let's Encrypt on 443)"
+        return 0
+    done
+}
+
+run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
+    # colors only on a real terminal — FORCE_MENU test runs stay greppable
+    local c_box="" c_hi="" c_dim="" c_off="" rb=""
+    if [[ -t 1 ]]; then
+        c_box=$'\e[1;36m' c_hi=$'\e[1;32m' c_dim=$'\e[2m' c_off=$'\e[0m'
+    fi
+    local installed=0 iver="" default_choice=1 choice=""
+    if [[ -f "$UNIT" || -x "$BIN" ]]; then
+        installed=1
+        iver="$(trun 10 "$BIN" version 2>/dev/null | head -1 || true)"
+        default_choice=3
+    fi
+    printf -v rb '─%.0s' {1..64}
+    printf '%s┌%s┐%s\n' "$c_box" "$rb" "$c_off"
+    printf '%s│  QUANTUM PANEL INSTALLER%*s│%s\n' "$c_box" 39 '' "$c_off"
+    printf '%s└%s┘%s\n' "$c_box" "$rb" "$c_off"
+    while :; do
+        if [[ $installed -eq 1 ]]; then
+            printf '%s  already installed: %s%s\n' "$c_hi" "${iver:-version unknown}" "$c_off"
+            printf '%s  (1 = reinstall/repair in domain mode; Enter preselects 3 = upgrade)%s\n' "$c_dim" "$c_off"
+        fi
+        printf "  %s1%s) Install panel — domain mode (nginx + Let's Encrypt on 443) — prompts for the domain\n" "$c_hi" "$c_off"
+        printf "  %s2%s) Uninstall / purge\n" "$c_hi" "$c_off"
+        printf "  %s3%s) Upgrade (existing install)\n" "$c_hi" "$c_off"
+        printf "  %s0%s) Exit\n" "$c_hi" "$c_off"
+        if ! menu_read "  choose [default ${default_choice}]: "; then
+            if [[ ${QUANTUM_FORCE_MENU:-0} == 1 ]]; then
+                info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
+                return 1
+            fi
+            die "menu: input ended (EOF) — aborting"
+        fi
+        choice="$MENU_REPLY"
+        [[ -z "$choice" ]] && choice="$default_choice"
+        case "$choice" in
+            1) if menu_domain_prompt; then return 0; fi ;;
+            2) if menu_confirm "  purge data too (panel.json, /var/lib/quantum-panel, certs)? [y/N]: "; then PURGE=1; fi
+               UNINSTALL=1
+               info "menu: uninstall selected (data $([[ $PURGE -eq 1 ]] && echo PURGED || echo KEPT))"; return 0 ;;
+            3) if [[ $installed -eq 1 ]]; then
+                   info "menu: upgrade selected"; UPGRADE=1; return 0
+               else
+                   warn "menu: no existing install — pick 1 (domain install)"
+               fi ;;
+            0) info "menu: exit"; exit 0 ;;
+            *) warn "menu: unknown choice '${choice}' — pick 0-3" ;;
+        esac
+    done
+}
+
+# Menu gate: ONLY a flag-less invocation can open the menu; a real TTY
+# (stdin, or an OPENABLE /dev/tty — the -r test alone lies inside containers)
+# or QUANTUM_FORCE_MENU=1 is required. Everything else — every flag, CI,
+# curl-pipes without a terminal — runs the deterministic non-interactive
+# path exactly as before.
+if [[ ${ORIG_ARGC} -eq 0 ]]; then
+    if [[ ${QUANTUM_FORCE_MENU:-0} == 1 || -t 0 ]] || (exec 3<>/dev/tty) 2>/dev/null; then
+        run_menu || true   # rc 1 = no menu answer → default quick install
+    else
+        info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
+    fi
+fi
+
+if [[ $UNINSTALL -eq 1 ]]; then need_root; panel_uninstall; exit 0; fi
 if [[ $UPGRADE -eq 1 ]]; then need_root; panel_upgrade; fi
 need_root
 if [[ $CHECK_ONLY -eq 1 ]]; then
     need_systemd
     check_install
 fi
-info "installing quantum-panel (arch $(arch_tag), version ${VERSION})"
+info "installing quantum-panel (arch $(arch_tag), version ${VERSION})${DOMAIN:+ — domain mode: $DOMAIN}"
 install_binary
 # Binary + checksum verified (fetch_binary dies on mismatch BEFORE this
 # point): only NOW do we require systemd for the unit/service work.
@@ -560,8 +1701,21 @@ create_user
 tls_selfsigned_step
 credential_step
 write_unit
+hardening_step
+if [[ -n "$DOMAIN" ]]; then
+    # domain_step fails soft (rc 1) when issuance fails — the panel stays in
+    # IP mode; it dies only when nginx itself cannot serve
+    if domain_step; then
+        DOMAIN_OK=1
+    else
+        DOMAIN_OK=0
+        warn "continuing in IP mode (panel reachable on https://<host-ip>:${TLS_PORT})"
+    fi
+fi
+if [[ $UNIT_CHANGED -eq 1 || $DROPIN_CHANGED -eq 1 || $BIND_CHANGED -eq 1 ]]; then
+    RESTART_PANEL=1
+fi
 firewall_step
 start_service
 verify
-info "done. Login over https://<host>:${TLS_PORT}${BASE_PATH:+/${BASE_PATH#/}}/ — the panel is management-only;"
-info "agents enroll with install-agent.sh against this URL."
+print_final_notes

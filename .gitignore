@@ -6,3 +6,5 @@ tests/.eng45-env.sh
 tests/.eng45.test
 wt-phase*/
 tests/.lab-scratch/
+tests/.installer-work/
+tests/.p59-suite*.log
