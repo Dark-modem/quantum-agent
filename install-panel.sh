@@ -239,6 +239,67 @@ panel_domain_normalize() { # $1 → stdout (normalized); rc 1 = not a plain FQDN
 }
 
 # ---------------------------------------------------------------------------
+# Presentation: startup banner + the falling-glyph interstitial ("mid-logo").
+# Both are TTY-only (piped/CI runs stay clean and greppable) and pure bash —
+# no external deps. Ctrl+C during the animation SKIPS it, never the install.
+# ---------------------------------------------------------------------------
+print_banner() {
+    [[ -t 1 ]] || return 0
+    local c1=$'\e[1;96m' c2=$'\e[2m' c0=$'\e[0m'
+    printf '%s' "$c1"
+    cat <<'BANNER'
+      ██████╗ ██╗   ██╗ █████╗ ███╗   ██╗████████╗██╗   ██╗███╗   ███╗
+      ██╔══██╗██║   ██║██╔══██╗████╗  ██║╚══██╔══╝██║   ██║████╗ ████║
+      ██████╔╝██║   ██║███████║██╔██╗ ██║   ██║   ██║   ██║██╔████╔██║
+      ██╔══██╗██║   ██║██╔══██║██║╚██╗██║   ██║   ██║   ██║██║╚██╔╝██║
+      ██║  ██║╚██████╔╝██║  ██║██║ ╚████║   ██║   ╚██████╔╝██║ ╚═╝ ██║
+      ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═══╝   ╚═╝    ╚═════╝ ╚═╝     ╚═╝
+BANNER
+    printf '%s  Quantum Tunnel System — panel installer (management plane only)%s\n\n' "$c2" "$c0"
+}
+
+quantum_fx() { # [seconds] — falling-glyph interstitial; integer seconds
+    [[ -t 1 ]] || return 0
+    local secs="${1:-2}" cols rows frames per_frame i r c ch glyphs
+    cols="$(tput cols 2>/dev/null || echo 80)"; rows=14
+    (( cols > 110 )) && cols=110
+    glyphs="01アイウエオカキクケコサシスセソタチツテトABCDEFGHKLMNPQRSTUVXYZ#\$%&@="
+    per_frame=$(( cols / 3 ))
+    frames=$(( secs > 0 ? secs * 25 : 25 ))
+    trap 'frames=0' INT
+    printf '\e[?25l'
+    local f
+    for (( f=0; f<frames; f++ )); do
+        local out=""
+        for (( i=0; i<per_frame; i++ )); do
+            r=$(( RANDOM % rows + 1 )); c=$(( RANDOM % cols + 1 ))
+            ch="${glyphs:RANDOM%${#glyphs}:1}"
+            out+="\e[${r};${c}H\e[1;32m${ch}\e[2;32m"
+            if (( r > 1 )); then
+                out+="\e[$(( r - 1 ));${c}H${glyphs:RANDOM%${#glyphs}:1}\e[0m"
+            else
+                out+="\e[0m"
+            fi
+        done
+        printf '%b' "$out"
+        sleep 0.04
+    done
+    printf '\e[0m\e[2J\e[H\e[?25h'
+    trap - INT
+    return 0
+}
+
+print_success() {
+    [[ -t 1 ]] || return 0
+    local g=$'\e[1;92m' c0=$'\e[0m'
+    printf '%s  ┌──────────────────────────────────────────────┐%s\n' "$g" "$c0"
+    printf '%s  │   ✔  QUANTUM PANEL IS UP — welcome aboard    │%s\n' "$g" "$c0"
+    printf '%s  └──────────────────────────────────────────────┘%s\n\n' "$g" "$c0"
+}
+
+print_banner
+
+# ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
 PORT="7777" BASE_PATH="" USERNAME="admin"
@@ -247,6 +308,7 @@ VERSION="latest" BINARY="" CHECKSUM="" REPLACED_BINARY=0
 UNINSTALL=0 PURGE=0 UPGRADE=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT="7443" SERVER_NAME=""
 DOMAIN="" DOMAIN_OK=0
 UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
+MENU_REQUESTED=0
 
 usage() { sed -n '2,99p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
@@ -265,6 +327,7 @@ while [[ $# -gt 0 ]]; do
         --binary)         BINARY="${2:-}"; shift 2;;
         --checksum)       CHECKSUM="${2:-}"; shift 2;;
         --domain)         DOMAIN="${2:-}"; shift 2;;
+        --menu)           MENU_REQUESTED=1; shift;;
         --no-start)       NO_START=1; shift;;
         --check)          CHECK_ONLY=1; shift;;
         --verify-only)    VERIFY_ONLY=1; shift;;
@@ -1544,9 +1607,13 @@ panel_upgrade() {
 
 print_final_notes() {
     if [[ $DOMAIN_OK -eq 1 ]]; then
+        quantum_fx 1
+        print_success
         info "done. Login over https://$DOMAIN/${BASE_PATH:+$BASE_PATH/} — nginx fronts the panel (loopback-only bind);"
         info "agents enroll against https://$DOMAIN (port 443). The old https://<ip>:${TLS_PORT} URL is no longer reachable from outside."
     else
+        quantum_fx 1
+        print_success
         info "done. Login over https://<host>:${TLS_PORT}${BASE_PATH:+/${BASE_PATH#/}}/ — the panel is management-only;"
         info "agents enroll with install-agent.sh against this URL."
     fi
@@ -1674,12 +1741,12 @@ run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
         choice="$MENU_REPLY"
         [[ -z "$choice" ]] && choice="$default_choice"
         case "$choice" in
-            1) if menu_domain_prompt; then return 0; fi ;;
+            1) if menu_domain_prompt; then quantum_fx 2; return 0; fi ;;
             2) if menu_confirm "  purge data too (panel.json, /var/lib/quantum-panel, certs)? [y/N]: "; then PURGE=1; fi
                UNINSTALL=1
                info "menu: uninstall selected (data $([[ $PURGE -eq 1 ]] && echo PURGED || echo KEPT))"; return 0 ;;
             3) if [[ $installed -eq 1 ]]; then
-                   info "menu: upgrade selected"; UPGRADE=1; return 0
+                   info "menu: upgrade selected"; UPGRADE=1; quantum_fx 2; return 0
                else
                    warn "menu: no existing install — pick 1 (domain install)"
                fi ;;
@@ -1689,12 +1756,16 @@ run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
     done
 }
 
-# Menu gate: ONLY a flag-less invocation can open the menu; a real TTY
+# Menu gate: a flag-less run OR an explicit --menu opens the menu; a real TTY
 # (stdin, or an OPENABLE /dev/tty — the -r test alone lies inside containers)
-# or QUANTUM_FORCE_MENU=1 is required. Everything else — every flag, CI,
-# curl-pipes without a terminal — runs the deterministic non-interactive
-# path exactly as before.
-if [[ ${ORIG_ARGC} -eq 0 ]]; then
+# or QUANTUM_FORCE_MENU=1 is required. Every other flag — CI, curl-pipes
+# without a terminal — runs the deterministic non-interactive path as before.
+# The menu opens for a flag-less run OR an explicit --menu — the GitHub
+# one-liner wrapper ALWAYS passes --binary/--checksum (its own plumbing), so
+# ORIG_ARGC alone can never open the menu on that path (alpha.2 field bug:
+# the human got the silent quick install instead of the menu). The wrapper
+# now appends --menu when it runs interactively with no operator flags.
+if [[ ${ORIG_ARGC} -eq 0 || $MENU_REQUESTED -eq 1 ]]; then
     if [[ ${QUANTUM_FORCE_MENU:-0} == 1 || -t 0 ]] || (exec 3<>/dev/tty) 2>/dev/null; then
         run_menu || true   # rc 1 = no menu answer → default quick install
     else
