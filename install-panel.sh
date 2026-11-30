@@ -89,7 +89,11 @@
 #         [--generate-password]) [--version latest|vX.Y.Z]
 #        [--binary FILE [--checksum SHA256]] [--no-start] [--check] [--yes]
 #        [--domain panel.example.com]        # nginx + ACME reverse proxy
-#        [--uninstall | --purge] [--upgrade] [--verify-only]
+#        [--uninstall [--purge-ssl]] [--upgrade] [--verify-only]
+#   --uninstall removes EVERYTHING Quantum owns (binary, unit, config, data,
+#   nginx vhosts, hardening, swap, user, console). Let's Encrypt SSL certs are
+#   KEPT by default (issuance is rate-limited) — --purge-ssl deletes them too.
+#   --purge is a legacy alias of --uninstall.
 #
 #   NO arguments + a terminal (TTY) → interactive menu instead (domain /
 #   uninstall / upgrade / exit; the domain is asked INSIDE the script).
@@ -322,13 +326,13 @@ read_panel_base() {
 PORT="7777" BASE_PATH="" USERNAME="admin"
 PASSWORD="" PASSWORD_FILE="" GENERATE=0
 VERSION="latest" BINARY="" CHECKSUM="" REPLACED_BINARY=0
-UNINSTALL=0 PURGE=0 UPGRADE=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT="7443" SERVER_NAME=""
+UNINSTALL=0 PURGE_SSL=0 UPGRADE=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT="7443" SERVER_NAME=""
 DOMAIN="" DOMAIN_OK=0
 UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
 MENU_REQUESTED=0
 PANEL_BASE=""   # the UI base path the PANEL actually assigned (panel.json)
 
-usage() { sed -n '2,99p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,102p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 ORIG_ARGC=$#   # the interactive menu opens ONLY for a flag-less invocation
 while [[ $# -gt 0 ]]; do
@@ -350,7 +354,8 @@ while [[ $# -gt 0 ]]; do
         --check)          CHECK_ONLY=1; shift;;
         --verify-only)    VERIFY_ONLY=1; shift;;
         --uninstall)      UNINSTALL=1; shift;;
-        --purge)          PURGE=1; UNINSTALL=1; shift;;
+        --purge)          UNINSTALL=1; shift;;   # legacy alias: uninstall is ALWAYS a full purge now
+        --purge-ssl)      PURGE_SSL=1; UNINSTALL=1; shift;;
         --upgrade)        UPGRADE=1; shift;;
         --yes)            shift;;
         -h|--help)        usage; exit 0;;
@@ -1561,12 +1566,27 @@ panel_prereq_step() {
 }
 
 panel_uninstall() {
-    info "uninstalling quantum-panel (purge=$PURGE)"
+    info "uninstalling quantum-panel — FULL removal (Let's Encrypt SSL: $([[ $PURGE_SSL -eq 1 ]] && echo DELETE || echo KEEP))"
+    # Which domain's Let's Encrypt certificate is ours? Read it from OUR
+    # vhost BEFORE the files are removed (fallback: a renewal conf using our
+    # ACME webroot). Never guess across foreign certificates.
+    local le_domain="" rc
+    if [[ -f "$NGINX_SITE" ]]; then
+        le_domain="$(awk '/^[[:space:]]*server_name/{gsub(/;/,"",$2); print $2; exit}' "$NGINX_SITE" 2>/dev/null || true)"
+    fi
+    if [[ -z "$le_domain" ]]; then
+        for rc in /etc/letsencrypt/renewal/*.conf; do
+            [[ -f "$rc" ]] || continue
+            if grep -q "webroot_path = ${ACME_WEBROOT}" "$rc" 2>/dev/null; then
+                le_domain="$(basename "$rc" .conf)"; break
+            fi
+        done
+    fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now quantum-panel.service 2>/dev/null || true
         systemctl disable --now quantum-tuner.service 2>/dev/null || true
     fi
-    for f in "$UNIT" "$BIN" "${BIN}.bak"; do
+    for f in "$UNIT" "$BIN" "${BIN}.bak" "${BIN}.new"; do
         [[ -f "$f" ]] && { rm -f "$f" && info "removed $f"; }
     done
     # the firewall rules Quantum created: the panel unit-tagged nft set
@@ -1584,29 +1604,51 @@ panel_uninstall() {
         "$MODULES_CONF" \
         "$TUNER_UNIT" "$TUNER_SCRIPT" \
         "$F2B_JAIL" \
-        "$RENEW_HOOK"; do
+        "$RENEW_HOOK" \
+        /usr/local/bin/quantum \
+        /usr/local/share/ca-certificates/quantum-panel-selfsigned.crt; do
         if [[ -e "$ours" ]]; then rm -f "$ours" && info "removed $ours"; fi
     done
     rmdir "$(dirname "$TRUSTED_PROXY_DROPIN")" 2>/dev/null || true
+    # the self-signed cert was also published into the host trust store —
+    # refresh it so no dangling anchor remains (bounded, fail-soft)
+    if have update-ca-certificates; then trun 30 update-ca-certificates >/dev/null 2>&1 || true; fi
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi
-    if [[ $PURGE -eq 1 ]]; then
-        for d in "$PANEL_DIR" /var/lib/quantum-panel; do
-            [[ -d "$d" ]] && { rm -rf "$d" && info "purged $d"; }
-        done
-        # the swapfile is ours by name: remove it only on --purge
-        if [[ -e "$SWAP_FILE" ]] || grep -qs "$SWAP_FILE" /etc/fstab 2>/dev/null; then
-            swapoff "$SWAP_FILE" 2>/dev/null || true
-            rm -f "$SWAP_FILE"
-            q_backup_file /etc/fstab
-            sed -i '\|^'"$SWAP_FILE"'[[:space:]]|d' /etc/fstab 2>/dev/null || true
-            info "removed $SWAP_FILE + its fstab entry"
-        fi
-        id "$PANEL_USER" >/dev/null 2>&1 && { userdel "$PANEL_USER" 2>/dev/null && info "removed the $PANEL_USER user"; } || true
-        info "data PURGED — panel.json, credentials, certificates dir, database are gone (LE account state under /etc/letsencrypt is left alone)"
-    else
-        info "data KEPT in $PANEL_DIR (use --purge to remove)"
+    # FULL purge (human order 2026-11-30): config, credentials, self-signed
+    # TLS, database and the stored installer copy all go — no data kept.
+    for d in "$PANEL_DIR" "$STATE_DIR"; do
+        [[ -d "$d" ]] && { rm -rf "$d" && info "purged $d"; }
+    done
+    # the swapfile is ours by name: remove it + its fstab entry
+    if [[ -e "$SWAP_FILE" ]] || grep -qs "$SWAP_FILE" /etc/fstab 2>/dev/null; then
+        swapoff "$SWAP_FILE" 2>/dev/null || true
+        rm -f "$SWAP_FILE"
+        q_backup_file /etc/fstab
+        sed -i '\|^'"$SWAP_FILE"'[[:space:]]|d' /etc/fstab 2>/dev/null || true
+        info "removed $SWAP_FILE + its fstab entry"
     fi
-    info "uninstall complete — other software (incl. foreign nginx sites) was not touched"
+    id "$PANEL_USER" >/dev/null 2>&1 && { userdel "$PANEL_USER" 2>/dev/null && info "removed the $PANEL_USER user"; } || true
+    rmdir "$ACME_WEBROOT" 2>/dev/null || true   # only when empty — never force
+    # SSL: Let's Encrypt issuance is RATE-LIMITED, so certificates are KEPT
+    # unless the operator explicitly asked (--purge-ssl / menu answer y).
+    # The account state under /etc/letsencrypt/accounts is never touched.
+    if [[ $PURGE_SSL -eq 1 ]]; then
+        if [[ -n "$le_domain" ]]; then
+            if have certbot && trun 60 certbot delete --cert-name "$le_domain" --non-interactive >/dev/null 2>&1; then
+                info "SSL deleted: certbot removed the certificate for $le_domain"
+            else
+                rm -rf "/etc/letsencrypt/live/$le_domain" "/etc/letsencrypt/archive/$le_domain"
+                rm -f "/etc/letsencrypt/renewal/$le_domain.conf"
+                info "SSL deleted: live/archive/renewal for $le_domain removed (certbot path unavailable)"
+            fi
+        else
+            warn "SSL delete requested but no Quantum domain found (vhost/renewal conf) — /etc/letsencrypt left alone"
+        fi
+    else
+        info "SSL KEPT: Let's Encrypt certificates under /etc/letsencrypt remain (rate-limited issuance); delete later with: certbot delete --cert-name <domain>"
+    fi
+    rm -f /var/log/quantum-panel-install.log 2>/dev/null || true
+    info "uninstall complete — panel fully removed; other software (incl. foreign nginx sites) was not touched"
 }
 
 # --upgrade: keep panel.json/data, replace the binary, rollback if the
@@ -1773,7 +1815,7 @@ menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
     done
 }
 
-run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
+run_menu() { # sets UNINSTALL/PURGE_SSL/UPGRADE/DOMAIN; rc 1 = default quick install
     # colors only on a real terminal — FORCE_MENU test runs stay greppable
     local c_box="" c_hi="" c_off="" rb=""
     if [[ -t 1 ]]; then
@@ -1794,7 +1836,7 @@ run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
             printf '%s  already installed: %s%s\n' "$c_hi" "${iver:-version unknown}" "$c_off"
         fi
         printf "  %s1%s) Install panel\n" "$c_hi" "$c_off"
-        printf "  %s2%s) Uninstall / purge\n" "$c_hi" "$c_off"
+        printf "  %s2%s) Uninstall\n" "$c_hi" "$c_off"
         printf "  %s3%s) Upgrade (existing install)\n" "$c_hi" "$c_off"
         printf "  %s0%s) Exit\n" "$c_hi" "$c_off"
         if ! menu_read "  choose [default ${default_choice}]: "; then
@@ -1808,9 +1850,12 @@ run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
         [[ -z "$choice" ]] && choice="$default_choice"
         case "$choice" in
             1) if menu_domain_prompt; then quantum_fx 2; return 0; fi ;;
-            2) if menu_confirm "  purge data too (panel.json, /var/lib/quantum-panel, certs)? [y/N]: "; then PURGE=1; fi
-               UNINSTALL=1
-               info "menu: uninstall selected (data $([[ $PURGE -eq 1 ]] && echo PURGED || echo KEPT))"; return 0 ;;
+            2) UNINSTALL=1
+               # full removal is the ONLY uninstall behavior (human order
+               # 2026-11-30); the single question is about the rate-limited
+               # Let's Encrypt SSL — default N = keep the certificates
+               if menu_confirm "  delete the SSL certificates too (Let's Encrypt)? [y/N]: "; then PURGE_SSL=1; fi
+               info "menu: uninstall selected (full removal; SSL $([[ $PURGE_SSL -eq 1 ]] && echo DELETED || echo KEPT))"; return 0 ;;
             3) if [[ $installed -eq 1 ]]; then
                    info "menu: upgrade selected"; UPGRADE=1; quantum_fx 2; return 0
                else

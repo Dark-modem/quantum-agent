@@ -32,7 +32,9 @@ rm -f /run/nginx.pid
 
 # reset state from previous tests (everything the installer may create)
 rm -rf /etc/quantum-panel /var/lib/quantum-panel
-rm -f /usr/local/bin/quantum-panel /usr/local/bin/quantum-panel.bak
+rm -f /usr/local/bin/quantum-panel /usr/local/bin/quantum-panel.bak /usr/local/bin/quantum-panel.new
+rm -f /usr/local/bin/quantum /usr/local/share/ca-certificates/quantum-panel-selfsigned.crt
+rm -f /var/log/quantum-panel-install.log
 rm -f /etc/nginx/sites-enabled/quantum-panel.conf \
       /etc/nginx/sites-enabled/quantum-panel-catchall.conf \
       /etc/nginx/sites-available/quantum-panel.conf \
@@ -76,6 +78,19 @@ rm -f /usr/local/bin/certbot
 if [ "$MODE" != "absent" ]; then
     cat > /usr/local/bin/certbot <<EOF
 #!/bin/bash
+# delete subcommand (uninstall --purge-ssl path): remove exactly the lineage
+if [ "\$1" = "delete" ]; then
+    CN=""
+    prev=""
+    for a in "\$@"; do
+        if [ "\$prev" = "--cert-name" ]; then CN="\$a"; fi
+        prev="\$a"
+    done
+    rm -rf "/etc/letsencrypt/live/\$CN" "/etc/letsencrypt/archive/\$CN"
+    rm -f "/etc/letsencrypt/renewal/\$CN.conf"
+    echo "Mock certbot: deleted \$CN"
+    exit 0
+fi
 DOM=""
 prev=""
 for a in "\$@"; do

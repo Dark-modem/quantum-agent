@@ -130,8 +130,12 @@ do_update() {
 }
 
 do_uninstall() {
-    if menu_read "${C_DIM}  purge data too (panel.json, state, certs)? [y/N]: ${C_OFF}"; then
-        [[ "${MENU_REPLY,,}" == y* ]] && exec bash "$STORED_INSTALLER" --purge
+    # uninstall = FULL removal (human order 2026-11-30). The only question is
+    # the rate-limited Let's Encrypt SSL — default N = keep the certificates.
+    if menu_read "${C_DIM}  delete the SSL certificates too (Let's Encrypt)? [y/N]: ${C_OFF}"; then
+        if [[ "${MENU_REPLY,,}" == y* ]]; then
+            exec bash "$STORED_INSTALLER" --uninstall --purge-ssl
+        fi
     fi
     exec bash "$STORED_INSTALLER" --uninstall
 }
@@ -150,7 +154,7 @@ main_menu() {
         printf "  %s3%s) Restart the panel service\n" "$C_HI" "$C_OFF"
         printf "  %s4%s) Live logs (journalctl -f, Ctrl+C to stop)\n" "$C_HI" "$C_OFF"
         printf "  %s5%s) Re-run the installer menu (domain mode, etc.)\n" "$C_HI" "$C_OFF"
-        printf "  %s6%s) Uninstall / purge\n" "$C_HI" "$C_OFF"
+        printf "  %s6%s) Uninstall\n" "$C_HI" "$C_OFF"
         printf "  %s0%s) Exit\n" "$C_HI" "$C_OFF"
         printf '%s  %s%s%s\n' "$C_BOX" "$rb" "$C_BOX" "$C_OFF"
         if ! menu_read "  choose: "; then

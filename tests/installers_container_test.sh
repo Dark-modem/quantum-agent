@@ -353,7 +353,7 @@ else
     bad "domain re-run (rc=$rc, vhost stable: $([ "$SUM1" = "$SUM2" ] && echo yes || echo NO))"
 fi
 
-echo "== 17. phase59: --uninstall removes ONLY our additive files =="
+echo "== 17. phase59: --uninstall = FULL removal; Let's Encrypt SSL kept by default =="
 out="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c 'cd /work && bash install-panel.sh --uninstall 2>&1')" && rc=0 || rc=$?
 if [ "$rc" -eq 0 ]; then
     ok "uninstall exits 0"
@@ -372,19 +372,41 @@ if docker exec "$CT2" bash -c '
              /etc/fail2ban/jail.d/quantum-sshd.local \
              /etc/letsencrypt/renewal-hooks/deploy/quantum-panel-reload.sh \
              /etc/systemd/system/quantum-panel.service \
-             /usr/local/bin/quantum-panel; do
+             /usr/local/bin/quantum-panel \
+             /usr/local/bin/quantum \
+             /usr/local/share/ca-certificates/quantum-panel-selfsigned.crt; do
         [ ! -e "$f" ] || { echo "SURVIVED: $f"; exit 1; }
     done' 2>&1; then
-    ok "all quantum-owned additive files removed"
+    ok "all quantum-owned files removed (incl. console + trust-store anchor)"
 else
     bad "uninstall left quantum files behind"
 fi
-if docker exec "$CT2" bash -c \
-   '[ -f /etc/quantum-test-foreign/marker ] && grep -q keep-me /etc/quantum-test-foreign/marker && [ ! -f /etc/quantum-panel/panel.json ] || true' 2>/dev/null \
-   && MSYS_NO_PATHCONV=1 docker exec "$CT2" cat /etc/quantum-test-foreign/marker 2>/dev/null | grep -q keep-me; then
-    ok "foreign marker survived; data kept without --purge"
+if docker exec "$CT2" bash -c '
+    grep -q keep-me /etc/quantum-test-foreign/marker &&
+    [ ! -e /etc/quantum-panel ] && [ ! -e /var/lib/quantum-panel ] &&
+    [ -s /etc/letsencrypt/live/panel.test.example/fullchain.pem ] &&
+    [ -f /etc/letsencrypt/renewal/panel.test.example.conf ]'; then
+    ok "foreign marker survived; data PURGED by default; Let's Encrypt SSL KEPT"
 else
-    bad "foreign software touched or data purged without --purge"
+    bad "full-purge/SSL-keep contract broken (foreign touched, data kept, or SSL deleted)"
+fi
+if echo "$out" | grep -q "SSL KEPT"; then
+    ok "uninstall announces SSL KEPT (rate-limited issuance)"
+else
+    bad "SSL-keep notice missing"
+fi
+
+echo "== 17b. phase59: --purge-ssl deletes the Let's Encrypt lineage too =="
+run_panel --password testpw1234 --domain panel.test.example >/dev/null 2>&1 || true
+out="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c 'cd /work && bash install-panel.sh --uninstall --purge-ssl 2>&1')" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && docker exec "$CT2" bash -c '
+    [ ! -e /etc/letsencrypt/live/panel.test.example ] &&
+    [ ! -e /etc/letsencrypt/archive/panel.test.example ] &&
+    [ ! -f /etc/letsencrypt/renewal/panel.test.example.conf ] &&
+    grep -q keep-me /etc/quantum-test-foreign/marker'; then
+    ok "--purge-ssl removed live/archive/renewal; foreign marker still alive"
+else
+    bad "--purge-ssl path (rc=$rc): $(echo "$out" | tail -3)"
 fi
 fi # end phase59 container branch
 
@@ -435,10 +457,18 @@ fi
 echo "== 22. menu: choice 2 dispatches the real uninstall flow (root) =="
 out="$(MSYS_NO_PATHCONV=1 docker exec -i "$CT" bash -c "cd /work && printf '2\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
 if [ "$rc" -eq 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
-   && echo "$out" | grep -q "uninstall complete"; then
-    ok "menu choice 2 (purge=y) runs the real uninstall to completion"
+   && echo "$out" | grep -q "uninstall complete" && echo "$out" | grep -q "Let's Encrypt SSL: DELETE"; then
+    ok "menu choice 2 (ssl=y) runs the real uninstall to completion"
 else
     bad "menu-driven uninstall (rc=$rc): $(echo "$out" | tail -3)"
+fi
+
+echo "== 22b. menu: choice 2 with empty answer → SSL kept (default N) =="
+out="$(MSYS_NO_PATHCONV=1 docker exec -i "$CT" bash -c "cd /work && printf '2\n\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && echo "$out" | grep -q "uninstall complete" && echo "$out" | grep -q "SSL KEPT"; then
+    ok "menu choice 2 (default answer) keeps SSL and completes the full removal"
+else
+    bad "menu default-SSL uninstall (rc=$rc): $(echo "$out" | tail -3)"
 fi
 
 echo "== 23. menu: --menu + wrapper plumbing flags (--binary/--checksum) opens the menu =="
@@ -461,6 +491,9 @@ else
 fi
 
 echo "== 25. quantum console: installed + stored installer + version =="
+# CT2 was fully uninstalled in 17/17b — reinstall so the console + the stored
+# installer copy exist again (this is exactly the state a fresh install leaves)
+run_panel --password testpw1234 >/dev/null 2>&1 || true
 out="$(docker exec "$CT2" bash -c '/usr/local/bin/quantum version 2>&1; test -x /etc/quantum-panel/install-panel.sh && echo STORED-OK' 2>&1)" && rc=0 || rc=$?
 if [ "$rc" -eq 0 ] && echo "$out" | grep -q "^quantum v" && echo "$out" | grep -q "STORED-OK"; then
     ok "quantum console installed (+ stored installer for offline uninstall/rerun)"
