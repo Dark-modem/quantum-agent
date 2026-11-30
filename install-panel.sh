@@ -96,11 +96,10 @@
 #   KEPT by default (issuance is rate-limited) — --purge-ssl deletes them too.
 #   --purge is a legacy alias of --uninstall.
 #
-#   NO arguments + a terminal (TTY) → interactive menu instead (domain /
-#   uninstall / upgrade / exit; the domain is asked INSIDE the script).
-#   ANY flag skips the menu; a flag-less run without a TTY defaults to
-#   the quick install. QUANTUM_FORCE_MENU=1 drives the menu from piped
-#   stdin (tests).
+#   NO arguments + a terminal (TTY) → the Quantum install and management menu.
+#   --menu explicitly opens it; without a TTY it refuses to start an install.
+#   Other flags run their own action; a flag-less run without a TTY still
+#   defaults to quick install. QUANTUM_FORCE_MENU=1 is for piped-input tests.
 ###############################################################################
 set -euo pipefail
 export LC_ALL=C
@@ -110,7 +109,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.6.2"
+SCRIPT_VERSION="v1.7.1"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -285,19 +284,26 @@ panel_domain_normalize() { # $1 → stdout (normalized); rc 1 = not a plain FQDN
 # no external deps. Ctrl+C during the animation SKIPS it, never the install.
 # ---------------------------------------------------------------------------
 print_banner() {
-    [[ -t 1 ]] || return 0
-    printf '\e[2J\e[3J\e[H'   # clean slate: clear screen + scrollback, home cursor
-    local c1=$'\e[1;96m' c2=$'\e[2m' c0=$'\e[0m'
-    printf '%s' "$c1"
-    cat <<'BANNER'
+    local c1="" c2="" c0="" cols=""
+    if [[ -t 1 ]]; then
+        printf '\e[2J\e[3J\e[H'
+        c1=$'\e[1;96m' c2=$'\e[2m' c0=$'\e[0m'
+        cols="$(trun 2 tput cols 2>/dev/null || true)"
+    fi
+    if [[ "$cols" =~ ^[0-9]{1,4}$ ]] && (( 10#$cols >= 70 )); then
+        printf '%s' "$c1"
+        cat <<'BANNER'
    ██████   ██    ██   █████   ███   ██  ████████  ██    ██  ████████
   ██    ██  ██    ██  ██   ██  ████  ██     ██     ██    ██  ██ ██ ██
   ██    ██  ██    ██  ███████  █████ ██     ██     ██    ██  ████████
   ██    ██  ██    ██  ██   ██  ████  ██     ██     ██    ██  ██    ██
-   ██████   ██    ██  ██   ██  ███  ███     ██     ██    ██  ██    ██
-       ██    ██████   ██   ██  ███   ██     ██      ██████   ██    ██
+   ██████   ██    ██  ██   ██  ██  ███     ██     ██    ██  ██    ██
+       ██    ██████   ██   ██  ██   ██     ██      ██████   ██    ██
 BANNER
-    printf '%s  Quantum Tunnel System — panel installer (management plane only)%s\n\n' "$c2" "$c0"
+    else
+        printf '%s  [Q]  QUANTUM PANEL%s\n' "$c1" "$c0"
+    fi
+    printf '%s  Quantum Tunnel System%s\n\n' "$c2" "$c0"
 }
 
 quantum_fx() { # [seconds] — falling-glyph interstitial; integer seconds
@@ -338,8 +344,6 @@ print_success() {
     printf '%s  │   ✔  QUANTUM PANEL IS UP — welcome aboard    │%s\n' "$g" "$c0"
     printf '%s  └──────────────────────────────────────────────┘%s\n\n' "$g" "$c0"
 }
-
-print_banner
 
 # The panel keeps the UI under a base path of its own — randomBase(12) is
 # assigned at FIRST config creation (main.go) as a per-install obscurity
@@ -438,11 +442,22 @@ download() {
 }
 
 release_latest() {
-    local out
-    out="$(trun 20 curl -fsSL --connect-timeout 8 "https://github.com/${REPO}/releases/latest" -o /dev/null -w '%{url_effective}' 2>/dev/null || true)"
-    out="${out##*/}"
-    [[ "$out" =~ ^v[0-9] ]] || return 1
-    printf '%s' "$out"
+    # The panel's public download channel includes prereleases. Do not
+    # substitute GitHub's stable-only /latest redirect if this check fails.
+    local url="https://api.github.com/repos/${REPO}/releases?per_page=1" feed tag
+    if have curl; then
+        feed="$(trun 20 curl -fsSL --connect-timeout 8 "$url" 2>/dev/null)" || return 1
+    elif have wget; then
+        feed="$(trun 20 wget -qO- --timeout=8 --tries=1 "$url" 2>/dev/null)" || return 1
+    else
+        return 1
+    fi
+    tag="$(trun 5 grep -om1 -E '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9][0-9A-Za-z.+_-]*"' <<< "$feed")" || return 1
+    tag="${tag#*:}"
+    tag="${tag#*\"}"
+    tag="${tag%\"}"
+    [[ "$tag" =~ ^v[0-9][0-9A-Za-z.+_-]*$ ]] || return 1
+    printf '%s' "$tag"
 }
 
 # fetch_binary DEST: put the checksum-verified binary at DEST and die on any
@@ -1879,6 +1894,30 @@ menu_confirm() { # prompt → rc 0 = yes, rc 1 = no (default N); EOF = abort
     esac
 }
 
+menu_account_action() { # installed command — run directly, then return to the menu
+    local installed="$1" action="$2" rc
+    if [[ $installed -ne 1 ]]; then
+        warn "menu: the panel is not installed"
+        return 0
+    fi
+    if [[ ! -x "$CONSOLE_BIN" ]]; then
+        warn "menu: the management console is missing — upgrade the panel to use this action"
+        return 0
+    fi
+    # Keep the controlling terminal for the username or silent password prompt.
+    if QUANTUM_NO_SELF_UPDATE=1 timeout --foreground --kill-after=5 900 bash "$CONSOLE_BIN" "$action"; then
+        return 0
+    else
+        rc=$?
+    fi
+    case "$rc" in
+        2) warn "menu: this console does not support the action — upgrade the panel" ;;
+        124|137) warn "menu: account action timed out — check the current state before retrying" ;;
+        *) warn "menu: account action did not complete" ;;
+    esac
+    return 0
+}
+
 menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
     local d ip host_ips
     while :; do
@@ -2051,46 +2090,54 @@ print_panel_status() { # the lines directly under the menu box
     printf '\n'
 }
 
-run_menu() { # sets UNINSTALL/PURGE_SSL/UPGRADE/DOMAIN; rc 1 = default quick install
-    # colors only on a real terminal — FORCE_MENU test runs stay greppable.
-    # Every button gets its OWN color (human order 2026-11-30: the menu must
-    # not look lifeless): install=green, uninstall=red, upgrade=yellow, exit=dim.
-    local c_box="" c_off="" c_inst="" c_unin="" c_upgr="" c_exit="" rb=""
+run_menu() { # sets UNINSTALL/PURGE_SSL/UPGRADE/DOMAIN; every exit or EOF stops the script
+    local c_off="" c_inst="" c_unin="" c_upgr="" c_status="" c_restart="" c_logs="" c_account="" c_exit=""
     if [[ -t 1 ]]; then
-        c_box=$'\e[1;36m' c_off=$'\e[0m'
-        c_inst=$'\e[1;32m' c_unin=$'\e[1;31m' c_upgr=$'\e[1;33m' c_exit=$'\e[2m'
+        c_off=$'\e[0m' c_inst=$'\e[1;32m' c_unin=$'\e[1;31m' c_upgr=$'\e[1;33m'
+        c_status=$'\e[1;36m' c_restart=$'\e[1;35m' c_logs=$'\e[1;34m' c_account=$'\e[1;37m' c_exit=$'\e[2m'
     fi
-    local installed=0 default_choice=1 choice=""
-    if [[ -f "$UNIT" || -x "$BIN" ]]; then
+    local installed=0 default_choice=1 choice="" source="standalone" target_note=""
+    if [[ -x "$BIN" ]]; then
         installed=1
         default_choice=3
     fi
-    printf -v rb '─%.0s' {1..64}
-    local hdr="  QUANTUM PANEL INSTALLER  ${SCRIPT_VERSION}"
-    printf '%s┌%s┐%s\n' "$c_box" "$rb" "$c_off"
-    printf '%s│%s%*s│%s\n' "$c_box" "$hdr" $(( 64 - ${#hdr} )) '' "$c_off"
-    printf '%s└%s┘%s\n' "$c_box" "$rb" "$c_off"
+    case "${QUANTUM_INSTALLER_SOURCE:-}" in
+        bundle) source="release bundle" ;;
+        stored) source="stored copy" ;;
+    esac
+
+    print_banner
+    printf '  installer  %s (%s)\n' "$SCRIPT_VERSION" "$source"
+    if [[ -n "$VERSION" && "$VERSION" != latest ]]; then
+        [[ "$source" == "release bundle" ]] || target_note=" (requested)"
+        printf '  target     %s%s\n' "$VERSION" "$target_note"
+    elif [[ "$source" == "stored copy" ]]; then
+        printf '  target     not checked; upgrade checks online\n'
+    fi
     print_panel_status
     while :; do
-        printf "  %s[1]%s %sInstall panel (nginx + domain)%s\n" "$c_inst" "$c_off" "$c_inst" "$c_off"
-        printf "  %s[2]%s %sUninstall%s\n" "$c_unin" "$c_off" "$c_unin" "$c_off"
-        printf "  %s[3]%s %sUpgrade (existing install)%s\n" "$c_upgr" "$c_off" "$c_upgr" "$c_off"
-        printf "  %s[0]%s %sExit%s\n" "$c_exit" "$c_off" "$c_exit" "$c_off"
-        if ! menu_read "  choose [default ${default_choice}]: "; then
-            if [[ ${QUANTUM_FORCE_MENU:-0} == 1 ]]; then
-                info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
-                return 1
-            fi
-            die "menu: input ended (EOF) — aborting"
+        printf "  %s[1]%s Install panel (nginx + domain)\n" "$c_inst" "$c_off"
+        printf "  %s[2]%s Uninstall\n" "$c_unin" "$c_off"
+        if [[ $installed -eq 1 ]]; then
+            printf "  %s[3]%s Upgrade (existing install)\n" "$c_upgr" "$c_off"
         fi
+        printf "  %s[4]%s Status\n" "$c_status" "$c_off"
+        if [[ $installed -eq 1 ]]; then
+            printf "  %s[5]%s Restart panel service\n" "$c_restart" "$c_off"
+            printf "  %s[6]%s Live logs (Ctrl+C to stop)\n" "$c_logs" "$c_off"
+            printf "  %s[7]%s Show admin username\n" "$c_account" "$c_off"
+            printf "  %s[8]%s Change admin username\n" "$c_account" "$c_off"
+            printf "  %s[9]%s Set new admin password\n" "$c_account" "$c_off"
+        fi
+        printf "  %s[0]%s Exit\n" "$c_exit" "$c_off"
+        menu_read "  choose [default ${default_choice}]: " || die "menu: input ended (EOF) — no action taken"
         choice="$MENU_REPLY"
         [[ -z "$choice" ]] && choice="$default_choice"
         case "$choice" in
             1) if menu_domain_prompt; then quantum_fx 2; return 0; fi ;;
             2) UNINSTALL=1
-               # full removal is the ONLY uninstall behavior (human order
-               # 2026-11-30); the single question is about the rate-limited
-               # Let's Encrypt SSL — default N = keep the certificates
+               # Full removal is the only uninstall mode; keep rate-limited
+               # Let's Encrypt certificates unless the operator explicitly opts in.
                if menu_confirm "  delete the SSL certificates too (Let's Encrypt)? [y/N]: "; then PURGE_SSL=1; fi
                info "menu: uninstall selected (full removal; SSL $([[ $PURGE_SSL -eq 1 ]] && echo DELETED || echo KEPT))"; return 0 ;;
             3) if [[ $installed -eq 1 ]]; then
@@ -2098,24 +2145,32 @@ run_menu() { # sets UNINSTALL/PURGE_SSL/UPGRADE/DOMAIN; rc 1 = default quick ins
                else
                    warn "menu: no existing install — pick 1 (domain install)"
                fi ;;
+            4) print_panel_status ;;
+            5) if [[ $installed -eq 1 ]]; then
+                   need_root
+                   if trun 30 systemctl restart quantum-panel; then info "panel restarted"
+                   else warn "restart failed — check: systemctl status quantum-panel"; fi
+               else warn "menu: panel is not installed"; fi ;;
+            6) if [[ $installed -eq 1 ]]; then
+                   trun 900 journalctl -u quantum-panel -f --no-pager || true
+               else warn "menu: panel is not installed"; fi ;;
+            7) menu_account_action "$installed" account-show ;;
+            8) menu_account_action "$installed" account-username ;;
+            9) menu_account_action "$installed" account-password ;;
             0) info "menu: exit"; exit 0 ;;
-            *) warn "menu: unknown choice '${choice}' — pick 0-3" ;;
+            *) warn "menu: unknown choice '${choice}' — choose a listed action" ;;
         esac
     done
 }
 
-# Menu gate: a flag-less run OR an explicit --menu opens the menu; a real TTY
-# (stdin, or an OPENABLE /dev/tty — the -r test alone lies inside containers)
-# or QUANTUM_FORCE_MENU=1 is required. Every other flag — CI, curl-pipes
-# without a terminal — runs the deterministic non-interactive path as before.
-# The menu opens for a flag-less run OR an explicit --menu — the GitHub
-# one-liner wrapper ALWAYS passes --binary/--checksum (its own plumbing), so
-# ORIG_ARGC alone can never open the menu on that path (alpha.2 field bug:
-# the human got the silent quick install instead of the menu). The wrapper
-# now appends --menu when it runs interactively with no operator flags.
+# Menu gate: a flag-less run or an explicit --menu may use a real terminal.
+# Only a flag-less run with no terminal retains the headless quick install.
+# The wrapper supplies --menu for interactive launches with a staged binary.
 if [[ ${ORIG_ARGC} -eq 0 || $MENU_REQUESTED -eq 1 ]]; then
     if [[ ${QUANTUM_FORCE_MENU:-0} == 1 || -t 0 ]] || (exec 3<>/dev/tty) 2>/dev/null; then
-        run_menu || true   # rc 1 = no menu answer → default quick install
+        run_menu
+    elif [[ $MENU_REQUESTED -eq 1 ]]; then
+        die "--menu requires an interactive terminal — no action taken"
     else
         info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
     fi

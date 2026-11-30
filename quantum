@@ -1,33 +1,18 @@
 #!/usr/bin/env bash
 ###############################################################################
-# quantum — management CLI for the INSTALLED Quantum panel (2026-11-30)
+# quantum — management CLI for the installed Quantum panel.
+# The interactive management menu belongs to install-panel.sh.
 #
-#   quantum            → interactive menu
-#   quantum status     → service/version/URLs/cert, no menu
-#   quantum update     → upgrade the PANEL to the newest release (official
-#                        one-liner; also refreshes this script + the stored
-#                        installer)
-#   quantum account    → show the admin username + login URL, then change
-#                        the username or set a new password (root; the
-#                        password is stored hashed and cannot be displayed,
-#                        only replaced)
-#   quantum version    → print this script's version
-#
-# SELF-UPDATE ON CALL (human order 2026-11-30): every invocation as root first
-# refreshes THIS script from the newest release — checksum-verified against the
-# release's checksums.txt, atomically installed, then re-exec'd — so the menu
-# is never a stale console. QUANTUM_NO_SELF_UPDATE=1 opts out; non-root runs
-# skip it silently (they cannot write /usr/local/bin).
-#
-# Everything here is READ-ONLY unless you choose an action in the menu.
-# Every binary call is timeout-bounded; the menu never breaks on a command
-# failure (no set -e).
+# Menu and upgrade invocations normally refresh the console and stored
+# installer from the newest release (checksum-verified, atomically installed).
+# Read-only and credential actions never refresh. QUANTUM_NO_SELF_UPDATE=1
+# also skips both refreshes for callers that manage their own updates.
 ###############################################################################
 set -uo pipefail
 export LC_ALL=C
 
 SCRIPT_NAME="quantum"
-QUANTUM_VERSION="v1.0.0-alpha.19"
+QUANTUM_VERSION="v1.0.0-alpha.20"
 REPO="Dark-modem/quantum-panel"
 INSTALL_SH_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
 # test overrides only (production defaults unchanged)
@@ -42,15 +27,23 @@ trun() { timeout --kill-after=5 "$1" "${@:2}"; }
 info()  { printf '[ quantum ] %s\n' "$*"; }
 warn()  { printf '[ quantum ] WARN: %s\n' "$*" >&2; }
 
-# --- TTY-only presentation -------------------------------------------------
-# Every menu button gets its OWN color (human order 2026-11-30): status=cyan,
-# update=green, restart=yellow, logs=magenta, rerun=blue, uninstall=red, exit=dim.
+usage() {
+    printf '%s\n' 'Usage: quantum [command]' \
+        '  menu              Open the installer menu (default; requires a terminal)' \
+        '  status            Show panel service, version, URLs and certificate' \
+        '  update, upgrade   Upgrade the panel to the newest release (root)' \
+        '  account           Show or change the admin login (aliases: user, passwd)' \
+        '  account-show      Show the configured admin username' \
+        '  account-username  Change the admin username (root, terminal)' \
+        '  account-password  Replace the admin password (root, terminal)' \
+        '  version           Show the console version' \
+        '  -h, --help        Show this help'
+}
+
 if [[ -t 1 ]]; then
-    C_HI=$'\e[1;32m' C_BOX=$'\e[1;96m' C_DIM=$'\e[2m' C_OFF=$'\e[0m'
-    C_ST=$'\e[1;36m' C_UP=$'\e[1;32m' C_RE=$'\e[1;33m' C_LG=$'\e[1;35m' C_RR=$'\e[1;34m' C_UN=$'\e[1;31m'
+    C_HI=$'\e[1;32m' C_OFF=$'\e[0m'
 else
-    C_HI="" C_BOX="" C_DIM="" C_OFF=""
-    C_ST="" C_UP="" C_RE="" C_LG="" C_RR="" C_UN=""
+    C_HI="" C_OFF=""
 fi
 
 menu_read() { # prompt → MENU_REPLY; rc 1 = no line (non-TTY / EOF)
@@ -70,24 +63,9 @@ menu_read() { # prompt → MENU_REPLY; rc 1 = no line (non-TTY / EOF)
     return 0
 }
 
-print_banner() {
-    [[ -t 1 ]] || return 0
-    printf '\e[2J\e[3J\e[H'
-    printf '%s  ┌──────────────────────────────────────────────┐%s\n' "$C_BOX" "$C_OFF"
-    printf '%s  │   QUANTUM  —  MANAGEMENT CONSOLE             │%s\n' "$C_BOX" "$C_OFF"
-    printf '%s  └──────────────────────────────────────────────┘%s\n' "$C_BOX" "$C_OFF"
-    local pv=""
-    if [[ -x "$BIN" ]]; then pv="$(panel_version | awk '{print $2}')"; fi
-    printf '%s  console %s%s\n' "$C_DIM" "$QUANTUM_VERSION" "$C_OFF"
-    if [[ -n "$pv" && "$pv" != "$QUANTUM_VERSION" ]]; then
-        printf '%s  panel   %s  (differs — [2] updates it)%s\n' "$C_DIM" "$pv" "$C_OFF"
-    fi
-    printf '\n'
-}
-
 not_installed() {
     warn "the panel is not installed on this machine ($BIN missing)"
-    info "install it with:  bash <(curl -fsSL $INSTALL_SH_URL)"
+    info "to install it, run: quantum menu (from a terminal)"
     exit 1
 }
 
@@ -125,11 +103,8 @@ latest_tag() { # newest tag, cached in a file for 5 minutes
 }
 
 refresh_stored_installer() {
-    # The console's option [5] runs /etc/quantum-panel/install-panel.sh, and
-    # THAT copy only changed when the installer ran — so after a console
-    # self-update the menu still said "installer v1.6.2" and looked stale
-    # (2026-11-30 field report). Keep the stored installer on the same release
-    # as the console: checksum-verified, atomic, once per release tag.
+    # Keep the installer menu on the same release as the console:
+    # checksum-verified, atomic, once per release tag.
     [[ ${QUANTUM_NO_SELF_UPDATE:-0} == 1 ]] && return 0
     if [[ $EUID -ne 0 && ${QUANTUM_SELF_UPDATE_FORCE:-0} != 1 ]]; then return 0; fi
     [[ -d "$PANEL_DIR" && -x "$STORED_INSTALLER" ]] || return 0
@@ -168,7 +143,7 @@ refresh_stored_installer() {
 }
 
 self_update_console() { # "$@" = the original args, replayed after the swap
-    # Refresh the CONSOLE script itself, on every call (root only). Fail-soft
+    # Refresh the CONSOLE script itself (root only). Fail-soft
     # everywhere: no network, no write access or a checksum mismatch just
     # leaves the current console in place — the menu must always open.
     [[ ${QUANTUM_NO_SELF_UPDATE:-0} == 1 || ${QUANTUM_SELF_UPDATED:-0} == 1 ]] && return 0
@@ -245,7 +220,6 @@ login_url() {
 }
 
 do_status() {
-    print_banner
     local state ver base url cert
     state="$(trun 10 systemctl is-active "$PANEL_UNIT" 2>/dev/null || echo unknown)"
     ver="$(panel_version)"
@@ -263,86 +237,155 @@ do_status() {
     fi
 }
 
-panel_json_field() { # key default
-    local key="$1" def="$2" v=""
-    if have python3 && [[ -f "${PANEL_DIR}/panel.json" ]]; then
-        v="$(GRE_PANEL_DIR="$PANEL_DIR" PD_KEY="$key" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get(os.environ["PD_KEY"]) or "")' 2>/dev/null || true)"
+panel_account_username() {
+    [[ -f "${PANEL_DIR}/panel.json" ]] && have python3 || return 1
+    trun 10 python3 -I -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as config:
+    username = json.load(config)["username"]
+if not isinstance(username, str) or not username or not username.isprintable():
+    sys.exit(1)
+print(username)
+' "${PANEL_DIR}/panel.json" </dev/null 2>/dev/null
+}
+
+do_account_show() {
+    local username
+    if ! username="$(panel_account_username)"; then
+        warn "could not read the configured username"
+        return 1
     fi
-    printf '%s' "${v:-$def}"
+    printf '%sUsername:%s %s\n' "$C_HI" "$C_OFF" "$username"
+    printf '%sPassword:%s stored as a one-way hash; it cannot be shown.\n' "$C_HI" "$C_OFF"
 }
 
-panel_set_username() { # new — write panel.json's username (json, not sed)
-    local u="$1"
-    have python3 || return 1
-    GRE_PANEL_DIR="$PANEL_DIR" NEW_USER="$u" trun 10 python3 -c 'import json,os; p=os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"); c=json.load(open(p)); c["username"]=os.environ["NEW_USER"]; json.dump(c, open(p,"w"), indent=2)' 2>/dev/null
-}
-
-menu_read_secret() { # prompt → MENU_REPLY (not echoed); rc 1 = no input
-    local prompt="$1" line=""
+menu_read_secret() { # prompt → caller-local SECRET_REPLY; rc 1 = no input
+    local prompt="$1" rc=0
+    # read -s -p disables echo before it displays the prompt. IFS= preserves
+    # whitespace. Use the controlling terminal, never a redirected input pipe.
     if [[ -t 0 ]]; then
-        printf '%s' "$prompt"
-        IFS= read -rs line || return 1
-        printf '\n'
-    elif [[ -r /dev/tty && -w /dev/tty ]] && (exec 3<>/dev/tty) 2>/dev/null; then
-        printf '%s' "$prompt" >/dev/tty 2>/dev/null || return 1
-        IFS= read -rs line </dev/tty 2>/dev/null || return 1
-        printf '\n' >/dev/tty 2>/dev/null || true
+        IFS= read -rsp "$prompt" SECRET_REPLY || rc=$?
+        printf '\n' >&2
+    elif ( : <>/dev/tty ) 2>/dev/null; then
+        {
+            IFS= read -rsp "$prompt" SECRET_REPLY || rc=$?
+            printf '\n' >&2
+        } </dev/tty 2>/dev/tty
     else
         return 1
     fi
-    MENU_REPLY="$line"
-    return 0
+    return "$rc"
 }
 
-do_account() {
-    # SHOW + CHANGE the admin credential. The password is an argon2id hash on
-    # disk: nothing can print the plaintext back, so "show" means the username
-    # and the exact login URL, and the only honest password action is REPLACE.
-    print_banner
-    local user="" login=""
-    user="$(panel_json_field username admin)"
-    login="$(login_url)"
-    printf '%sUsername:%s %s\n' "$C_HI" "$C_OFF" "$user"
-    if [[ -n "$login" ]]; then printf '%sLogin:%s    %s\n' "$C_HI" "$C_OFF" "$login"; fi
-    printf '%sPassword:%s stored hashed (argon2id) — it cannot be shown; change it below.\n\n' "$C_HI" "$C_OFF"
+account_write_ready() { # console command, required capability
     if [[ $EUID -ne 0 ]]; then
-        warn "changes need root — run: sudo quantum"
+        warn "run as root: sudo quantum $1"
+        return 1
+    fi
+    [[ -x "$BIN" ]] || not_installed
+    # An old binary may accept the command or flag differently. Probe only its
+    # read-only version path and fail closed before prompting for a new value.
+    if ! have python3 || ! trun 10 "$BIN" version --json </dev/null 2>/dev/null |
+        trun 10 python3 -I -c '
+import json, sys
+version = json.load(sys.stdin)
+sys.exit(not (version["name"] == "quantum-panel" and version[sys.argv[1]] is True))
+' "$2" >/dev/null 2>&1; then
+        warn "the installed panel does not support $1 — upgrade it before changing credentials"
+        return 1
+    fi
+}
+
+account_finish_change() { # credential name, panel CLI exit status
+    local kind="$1" rc="$2"
+    case "$rc" in
+        0) ;;
+        3) warn "$kind saved, but session revocation was not confirmed" ;;
+        124|137)
+            warn "$kind change timed out — outcome unknown; check the panel before retrying"
+            return 1 ;;
+        *)
+            warn "$kind change failed — no restart attempted"
+            return 1 ;;
+    esac
+    if ! trun 30 systemctl restart "$PANEL_UNIT" </dev/null >/dev/null 2>&1; then
+        warn "$kind saved, but panel restart failed — check: systemctl status $PANEL_UNIT"
+        return 1
+    fi
+    if ! trun 10 systemctl is-active --quiet "$PANEL_UNIT" </dev/null >/dev/null 2>&1; then
+        warn "$kind saved, but the panel service is not confirmed active — check: systemctl status $PANEL_UNIT"
+        return 1
+    fi
+    if [[ "$rc" == 3 ]]; then return 3; fi
+    info "$kind changed — panel service is active"
+}
+
+do_account_username() {
+    account_write_ready account-username username_change || return 1
+    local MENU_REPLY current rc=0
+    if ! menu_read "  new username (3-32 chars: letters, digits, . _ -): "; then
+        info "username change canceled — nothing changed"
+        return 0
+    fi
+    if [[ ! "$MENU_REPLY" =~ ^[A-Za-z0-9._-]{3,32}$ ]]; then
+        warn "invalid username — nothing changed"
+        return 1
+    fi
+    if ! current="$(panel_account_username)"; then
+        warn "could not read the configured username — nothing changed"
+        return 1
+    fi
+    if [ "$MENU_REPLY" = "$current" ]; then
+        info "username is already configured — nothing changed"
+        return 0
+    fi
+    GRE_PANEL_DIR="$PANEL_DIR" trun 60 "$BIN" set-username "$MENU_REPLY" </dev/null >/dev/null 2>&1 || rc=$?
+    account_finish_change username "$rc"
+}
+
+do_account_password() (
+    # Neither inherited tracing nor allexport is safe around a secret read.
+    set +x +a
+    account_write_ready account-password password_stdin || return 1
+    local SECRET_REPLY="" first_password="" rc=0
+    export -n SECRET_REPLY first_password
+    if ! menu_read_secret "  new password (min 12, not shown): "; then
+        info "password change canceled — nothing changed"
+        return 0
+    fi
+    first_password="$SECRET_REPLY"
+    if [[ ${#first_password} -lt 12 ]]; then
+        warn "too short — minimum 12 characters"
+        return 1
+    fi
+    if ! menu_read_secret "  repeat the password: "; then
+        info "password change canceled — nothing changed"
+        return 0
+    fi
+    # Exact bytes even if the invoking shell enabled nocasematch.
+    if [ "$first_password" != "$SECRET_REPLY" ]; then
+        warn "the two passwords differ — nothing changed"
+        return 1
+    fi
+    # builtin printf keeps the password out of process argv and writes only
+    # to the backend pipe. Never display backend errors or diagnostics here.
+    builtin printf '%s\n' "$first_password" 2>/dev/null |
+        GRE_PANEL_DIR="$PANEL_DIR" trun 60 "$BIN" password --stdin >/dev/null 2>&1 || rc=$?
+    unset first_password SECRET_REPLY
+    account_finish_change password "$rc"
+)
+
+do_account() {
+    [[ -x "$BIN" ]] || not_installed
+    do_account_show || return 1
+    if [[ $EUID -ne 0 ]]; then
+        warn "changes need root — run: sudo quantum account"
         return 1
     fi
     if ! menu_read "  [u] change username   [p] change password   [Enter] back: "; then return 0; fi
     case "${MENU_REPLY,,}" in
-        u)
-            if ! menu_read "  new username (3-32 chars: letters, digits, . _ -): "; then return 0; fi
-            local nu="$MENU_REPLY"
-            if [[ ! "$nu" =~ ^[A-Za-z0-9._-]{3,32}$ ]]; then warn "invalid username — nothing changed"; return 1; fi
-            if panel_set_username "$nu"; then
-                info "username: ${user} -> ${nu}"
-                trun 30 systemctl restart "$PANEL_UNIT" >/dev/null 2>&1 \
-                    || warn "restart failed — check: systemctl status $PANEL_UNIT"
-                info "done — sign in with the new username"
-            else
-                warn "could not write ${PANEL_DIR}/panel.json — nothing changed"
-            fi
-            ;;
-        p)
-            local p1="" p2=""
-            if ! menu_read_secret "  new password (min 12, not shown): "; then return 0; fi
-            p1="$MENU_REPLY"
-            if [[ ${#p1} -lt 12 ]]; then warn "too short — minimum 12 characters"; return 1; fi
-            if ! menu_read_secret "  repeat the password: "; then return 0; fi
-            p2="$MENU_REPLY"
-            if [[ "$p1" != "$p2" ]]; then warn "the two passwords differ — nothing changed"; return 1; fi
-            if GRE_PANEL_DIR="$PANEL_DIR" trun 60 "$BIN" password "$p1" >/dev/null 2>&1; then
-                unset p1 p2
-                info "password changed"
-                trun 30 systemctl restart "$PANEL_UNIT" >/dev/null 2>&1 \
-                    || warn "restart failed — check: systemctl status $PANEL_UNIT"
-                info "done — sign in with the new password"
-            else
-                unset p1 p2
-                warn "the panel rejected the password (needs upper+lower+digit+symbol, min 12) — nothing changed"
-            fi
-            ;;
+        u) do_account_username ;;
+        p) do_account_password ;;
         *) return 0 ;;
     esac
 }
@@ -354,9 +397,10 @@ do_update() (
         return 1
     fi
     local latest own pv tmp rc=0
+    local version_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
     info "checking GitHub for a newer release…"
     latest="$(latest_tag)" || latest=""
-    if [[ ! "$latest" =~ ^v[0-9] ]]; then
+    if [[ ! "$latest" =~ $version_pattern ]]; then
         warn "could not resolve the newest release (network?) — nothing was changed"
         return 1
     fi
@@ -380,7 +424,7 @@ do_update() (
         warn "update download FAILED or returned an empty file — installer was not run"
         return 1
     fi
-    trun 900 bash "$tmp" || rc=$?
+    trun 900 bash "$tmp" --upgrade --version "$latest" || rc=$?
     if [[ $rc -ne 0 ]]; then
         warn "update FAILED (exit $rc) — see the output above; nothing was forced"
         return 1
@@ -388,72 +432,56 @@ do_update() (
     info "update finished — re-check with: quantum status"
 )
 
-do_uninstall() {
-    # uninstall = FULL removal (human order 2026-11-30). The only question is
-    # the rate-limited Let's Encrypt SSL — default N = keep the certificates.
-    if menu_read "${C_DIM}  delete the SSL certificates too (Let's Encrypt)? [y/N]: ${C_OFF}"; then
-        if [[ "${MENU_REPLY,,}" == y* ]]; then
-            exec bash "$STORED_INSTALLER" --uninstall --purge-ssl
-        fi
+open_installer_menu() (
+    if [[ -f "$STORED_INSTALLER" && -r "$STORED_INSTALLER" ]]; then
+        QUANTUM_INSTALLER_SOURCE=stored exec bash "$STORED_INSTALLER" --menu
+    elif [[ -e "$STORED_INSTALLER" || -L "$STORED_INSTALLER" || ( -d "$PANEL_DIR" && ! -x "$PANEL_DIR" ) ]]; then
+        warn "cannot open the stored installer ($STORED_INSTALLER)"
+        return 1
     fi
-    exec bash "$STORED_INSTALLER" --uninstall
-}
 
-main_menu() {
-    local installed=0
-    [[ -x "$BIN" ]] && installed=1
-    [[ $installed -eq 0 ]] && not_installed
-    local rb choice sinv=""
-    if [[ -x "$STORED_INSTALLER" ]]; then
-        sinv="$(trun 10 bash "$STORED_INSTALLER" --script-version 2>/dev/null | awk '{print $2}' || true)"
+    local tmp rc=0
+    if ! tmp="$(mktemp -t quantum-installer.XXXXXX)"; then
+        warn "could not stage the installer — installer was not run"
+        return 1
     fi
-    printf -v rb '─%.0s' {1..46}
-    while :; do
-        print_banner
-        printf '%s  %s%s%s\n' "$C_BOX" "$rb" "$C_BOX" "$C_OFF"
-        printf "  %s[1]%s %sStatus (service, version, URLs, certificate)%s\n" "$C_ST" "$C_OFF" "$C_ST" "$C_OFF"
-        printf "  %s[2]%s %sUpdate — check GitHub and self-update%s\n" "$C_UP" "$C_OFF" "$C_UP" "$C_OFF"
-        printf "  %s[3]%s %sRestart the panel service%s\n" "$C_RE" "$C_OFF" "$C_RE" "$C_OFF"
-        printf "  %s[4]%s %sLive logs (journalctl -f, Ctrl+C to stop)%s\n" "$C_LG" "$C_OFF" "$C_LG" "$C_OFF"
-        printf "  %s[5]%s %sRe-run the installer menu${sinv:+ ($sinv)}%s\n" "$C_RR" "$C_OFF" "$C_RR" "$C_OFF"
-        printf "  %s[6]%s %sAdmin credential — show username, change username / password%s\n" "$C_ST" "$C_OFF" "$C_ST" "$C_OFF"
-        printf "  %s[7]%s %sUninstall%s\n" "$C_UN" "$C_OFF" "$C_UN" "$C_OFF"
-        printf "  %s[0]%s %sExit%s\n" "$C_DIM" "$C_OFF" "$C_DIM" "$C_OFF"
-        printf '%s  %s%s%s\n' "$C_BOX" "$rb" "$C_BOX" "$C_OFF"
-        if ! menu_read "  choose: "; then
-            info "no TTY — use: quantum status | update | version"
-            exit 0
-        fi
-        choice="$MENU_REPLY"
-        case "$choice" in
-            1) do_status; menu_read "${C_DIM}  [Enter] back…${C_OFF}" || true ;;
-            2) do_update;  menu_read "${C_DIM}  [Enter] back…${C_OFF}" || true ;;
-            3) trun 30 systemctl restart "$PANEL_UNIT" \
-                   && info "panel restarted" || warn "restart failed — check: systemctl status $PANEL_UNIT"
-               menu_read "${C_DIM}  [Enter] back…${C_OFF}" || true ;;
-            4) trun 900 bash -c "journalctl -u $PANEL_UNIT -f --no-pager" || true ;;
-            5) if [[ -x "$STORED_INSTALLER" ]]; then exec bash "$STORED_INSTALLER" --menu
-               else trun 900 bash -c "curl -fsSL '$INSTALL_SH_URL' | bash" || true; fi ;;
-            6) do_account; menu_read "${C_DIM}  [Enter] back…${C_OFF}" || true ;;
-            7) do_uninstall ;;
-            0) printf '\e[2J\e[3J\e[H'; exit 0 ;;
-            *) warn "unknown choice '${choice}' — pick 0-7" ;;
-        esac
-    done
-}
+    trap 'rm -f -- "$tmp"' EXIT
+    if ! fetch "$INSTALL_SH_URL" "$tmp" || [[ ! -s "$tmp" ]]; then
+        warn "installer download FAILED or returned an empty file — installer was not run"
+        return 1
+    fi
+    # Keep the terminal available to the interactive wrapper under timeout.
+    timeout --foreground --kill-after=5 900 bash "$tmp" --menu || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        warn "installer FAILED (exit $rc) — see the output above"
+        return "$rc"
+    fi
+)
 
 case "${1:-}" in
     version) printf '%s %s\n' "$SCRIPT_NAME" "$QUANTUM_VERSION"; exit 0 ;;
-    -h|--help) sed -n '2,32p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    menu|"")
+        # Check before refresh or bootstrap. A /dev/tty node is not proof of a
+        # controlling terminal, and old stored installers may fall through.
+        if [[ ! -t 0 && ${FORCE_MENU:-0} != 1 ]] && ! ( : <>/dev/tty ) 2>/dev/null; then
+            info "no TTY — use an explicit command or run quantum menu from a terminal"
+            usage
+            exit 0
+        fi
+        ;;
+    status) [[ -x "$BIN" ]] || not_installed; do_status; exit $? ;;
+    account-show) do_account_show; exit $? ;;
+    account-username) do_account_username; exit $? ;;
+    account-password) do_account_password; exit $? ;;
+    account|user|passwd) do_account; exit $? ;;
+    update|upgrade) ;;
+    *) warn "unknown command '${1}'"; usage >&2; exit 2 ;;
 esac
-# Self-update BEFORE the action (root only, fail-soft) — re-exec replays "$@"
-# so `quantum status` stays `status` after the swap, never silently the menu.
+# Menu and upgrades keep their existing refresh path; re-exec replays "$@".
 self_update_console "$@"
 refresh_stored_installer
 case "${1:-}" in
-    status)  [[ -x "$BIN" ]] || not_installed; do_status ;;
-    update)  [[ -x "$BIN" ]] || not_installed; do_update ;;
-    account|user|passwd) [[ -x "$BIN" ]] || not_installed; do_account ;;
-    menu|"") main_menu ;;
-    *) warn "unknown command '${1}' — use: quantum (menu) | status | update | version"; exit 2 ;;
+    update|upgrade) [[ -x "$BIN" ]] || not_installed; do_update ;;
+    menu|"") open_installer_menu ;;
 esac

@@ -419,7 +419,7 @@ fi # end phase59 container branch
 echo "== 18. menu: non-TTY flag-less → quick-install default (menu skipped) =="
 out="$(docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh' 2>&1)" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "no TTY — running quick install" \
-   && echo "$out" | grep -q "run as root" && ! echo "$out" | grep -q "QUANTUM PANEL INSTALLER"; then
+   && echo "$out" | grep -q "run as root" && ! echo "$out" | grep -qF "Quantum Tunnel System"; then
     ok "flag-less non-TTY: menu skipped, quick-install default, flow reaches need_root"
 else
     bad "non-TTY default (rc=$rc): $(echo "$out" | tail -3)"
@@ -427,7 +427,7 @@ fi
 
 echo "== 19. menu: FORCE_MENU + piped answers → domain mode driven =="
 out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '1\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
+if [ "$rc" -ne 0 ] && echo "$out" | grep -qF "Quantum Tunnel System" \
    && echo "$out" | grep -q "domain mode selected — panel.example.com" \
    && echo "$out" | grep -q "run as root"; then
     ok "FORCE_MENU + piped '1 / domain / y' drives the menu into domain mode"
@@ -447,7 +447,7 @@ fi
 echo "== 21. menu: any flag skips the menu =="
 out="$(MSYS_NO_PATHCONV=1 docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh --check' 2>&1)" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "run as root" \
-   && ! echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
+   && ! echo "$out" | grep -qF "Quantum Tunnel System" \
    && ! echo "$out" | grep -q "no TTY — running quick install"; then
     ok "flags win: --check skips the menu and the no-TTY hint entirely"
 else
@@ -456,7 +456,7 @@ fi
 
 echo "== 22. menu: choice 2 dispatches the real uninstall flow (root) =="
 out="$(MSYS_NO_PATHCONV=1 docker exec -i "$CT" bash -c "cd /work && printf '2\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER" \
+if [ "$rc" -eq 0 ] && echo "$out" | grep -qF "Quantum Tunnel System" \
    && echo "$out" | grep -q "uninstall complete" && echo "$out" | grep -q "Let's Encrypt SSL: DELETE"; then
     ok "menu choice 2 (ssl=y) runs the real uninstall to completion"
 else
@@ -476,7 +476,7 @@ out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work &&
 panel.example.com
 y
 ' | QUANTUM_FORCE_MENU=1 bash install-panel.sh --binary /work/nope --checksum abcd --menu 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && echo "$out" | grep -q "QUANTUM PANEL INSTALLER"    && echo "$out" | grep -q "domain mode selected — panel.example.com"    && echo "$out" | grep -q "run as root"; then
+if [ "$rc" -ne 0 ] && echo "$out" | grep -qF "Quantum Tunnel System"    && echo "$out" | grep -q "domain mode selected — panel.example.com"    && echo "$out" | grep -q "run as root"; then
     ok "--menu overrides the plumbing flags: the one-liner path gets the menu"
 else
     bad "--menu with plumbing flags (rc=$rc): $(echo "$out" | tail -5)"
@@ -484,7 +484,7 @@ fi
 
 echo "== 24. menu: plumbing flags WITHOUT --menu still skip (CI determinism) =="
 out="$(docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh --binary /work/nope --checksum abcd' 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && echo "$out" | grep -q "run as root"    && ! echo "$out" | grep -q "QUANTUM PANEL INSTALLER"    && ! echo "$out" | grep -q "no TTY — running quick install"; then
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "run as root"    && ! echo "$out" | grep -qF "Quantum Tunnel System"    && ! echo "$out" | grep -q "no TTY — running quick install"; then
     ok "plumbing flags alone keep the deterministic skip (no menu, no hint)"
 else
     bad "plumbing-flag skip (rc=$rc): $(echo "$out" | tail -3)"
