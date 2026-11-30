@@ -59,8 +59,8 @@ type agentWSStatus struct {
 }
 
 // agentPersistedState is the journal at <infra.ConfigDir>/agent-state.json.
-// DesiredStatus is "pending" (received, apply in flight or deferred),
-// "applied" (acknowledged ok) or "failed" (acknowledged with an error).
+// DesiredStatus is "pending" (admitted, apply in flight or deferred),
+// "applied" (apply succeeded) or "failed" (apply failure acknowledged).
 type agentPersistedState struct {
 	Desired       *agentDesired `json:"desired"`
 	DesiredStatus string        `json:"desired_status,omitempty"`
@@ -118,6 +118,28 @@ func agentMutateState(fn func(*agentPersistedState)) error {
 		return err
 	}
 	return agentAtomicWrite(agentStatePath(), buf.Bytes(), 0600)
+}
+
+// agentRecordV2Ack updates the outcome only for the current v2 journal. The
+// WebSocket write runs outside agentMu; another delivery or replay can have
+// superseded this attempt while it was in flight.
+func agentRecordV2Ack(ack agentAck) {
+	_ = agentMutateState(func(st *agentPersistedState) {
+		var journal struct {
+			Revision string `json:"revision"`
+		}
+		if json.Unmarshal(st.DesiredV2Raw, &journal) != nil || journal.Revision != ack.Revision ||
+			agentRevisionNewer(st.AppliedRevision, ack.Revision) || (!ack.OK && st.AppliedRevision == ack.Revision) {
+			return
+		}
+		st.LastAck = &ack
+		if ack.OK {
+			st.AppliedRevision = ack.Revision
+			st.DesiredStatus = "applied"
+		} else {
+			st.DesiredStatus = "failed"
+		}
+	})
 }
 
 // agentAtomicWrite writes data to path via a temp file + rename, so a crash

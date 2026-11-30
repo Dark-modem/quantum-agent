@@ -27,7 +27,7 @@ set -uo pipefail
 export LC_ALL=C
 
 SCRIPT_NAME="quantum"
-QUANTUM_VERSION="v1.0.0-alpha.18"
+QUANTUM_VERSION="v1.0.0-alpha.19"
 REPO="Dark-modem/quantum-panel"
 INSTALL_SH_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
 # test overrides only (production defaults unchanged)
@@ -347,13 +347,13 @@ do_account() {
     esac
 }
 
-do_update() {
+do_update() (
     # Root-only: the one-liner installs a systemd unit and writes /usr/local/bin.
     if [[ $EUID -ne 0 ]]; then
         warn "run as root: sudo quantum update"
         return 1
     fi
-    local latest own pv rc=0
+    local latest own pv tmp rc=0
     info "checking GitHub for a newer release…"
     latest="$(latest_tag)" || latest=""
     if [[ ! "$latest" =~ ^v[0-9] ]]; then
@@ -370,13 +370,23 @@ do_update() {
         return 0
     fi
     info "updating to $latest (panel ${pv:-unknown}, console $own) — the official one-liner runs"
-    trun 900 bash -c "curl -fsSL '$INSTALL_SH_URL' | bash" || rc=$?
+    if ! tmp="$(mktemp -t quantum-installer.XXXXXX)"; then
+        warn "update FAILED: could not stage the installer — nothing was changed"
+        return 1
+    fi
+    trap 'rm -f -- "$tmp"' EXIT
+    # Don't let bash execute a prefix of an installer whose download failed.
+    if ! fetch "$INSTALL_SH_URL" "$tmp" || [[ ! -s "$tmp" ]]; then
+        warn "update download FAILED or returned an empty file — installer was not run"
+        return 1
+    fi
+    trun 900 bash "$tmp" || rc=$?
     if [[ $rc -ne 0 ]]; then
         warn "update FAILED (exit $rc) — see the output above; nothing was forced"
         return 1
     fi
     info "update finished — re-check with: quantum status"
-}
+)
 
 do_uninstall() {
     # uninstall = FULL removal (human order 2026-11-30). The only question is

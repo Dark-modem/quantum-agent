@@ -119,9 +119,8 @@ func (s *agentSession) decodeInbound(raw []byte) (typ string, envVersion int, da
 	return typ, protocol.ProtoVersionV1, data, err
 }
 
-// handleDesiredV2 journals the v2 desired as pending (crash-safe boot
-// replay without the panel), applies it, acks with the hardening journal
-// reference and pushes a fresh heartbeat.
+// handleDesiredV2 fences and journals an accepted v2 desired as pending
+// before applying it, then sends its ack and a fresh heartbeat.
 func (s *agentSession) handleDesiredV2(data []byte) {
 	var d protocol.DesiredV2
 	if uerr := json.Unmarshal(data, &d); uerr != nil {
@@ -129,45 +128,49 @@ func (s *agentSession) handleDesiredV2(data []byte) {
 		s.fail(uerr)
 		return
 	}
-	raw := append([]byte(nil), data...)
-	if err := agentMutateState(func(st *agentPersistedState) {
-		st.DesiredV2Raw = raw
-		st.DesiredStatus = "pending"
-	}); err != nil {
-		log.Printf("[agent] cannot persist v2 desired: %v", err)
-	}
 	agentMu.Lock()
-	ack := agentApplyDesiredV2(&d)
+	ack, admitted := agentApplyNewDesiredV2(&d, data)
 	agentMu.Unlock()
 	if err := s.send(agentMsgAck, ack); err != nil {
 		log.Printf("[agent] v2 ack send failed: %v", err)
 		s.fail(err)
-		return // state stays pending; the next boot replays it
+		return // accepted state remains replayable (pending or applied)
 	}
-	agentRecordAck(d.Revision, ack)
+	if admitted {
+		agentRecordV2Ack(ack)
+	}
 	s.sendHeartbeat()
 }
 
-// agentApplyDesiredV2 converges the host to a DesiredV2 document. Used
-// online (with a panel to ack) and at boot without the panel. Revision
-// fencing matches v1: strictly newer revisions only, applied
-// idempotently; stale/equal revisions are refused.
 func agentApplyDesiredV2(d *protocol.DesiredV2) agentAck {
-	return agentApplyDesiredV2Fenced(d, true)
+	ack, _ := agentApplyNewDesiredV2(d, nil)
+	return ack
 }
 
-// agentApplyDesiredV2Fenced is the apply with an explicit fencing switch:
-// boot replay of the agent's own journaled document re-applies the exact
-// revision it already ran (idempotent by contract), so it must bypass the
-// newer-revision fence or every agent restart would drop its tunnels
-// until the panel pushes again.
-func agentApplyDesiredV2Fenced(d *protocol.DesiredV2, fence bool) agentAck {
-	ack := agentAck{Revision: d.Revision, OK: true, Kind: "desired-v2"}
-	if fence && !agentV2FenceAccepts(d.Revision) {
-		ack.OK = false
-		ack.Error = fmt.Sprintf("stale or duplicate revision %s", d.Revision)
-		return ack
+// agentApplyNewDesiredV2 admits strictly newer revisions only. Online callers
+// hold agentMu across the fence, pending journal write, and apply so a refused
+// or reordered delivery cannot replace the boot document. Nil raw skips the
+// pending write for direct applies.
+func agentApplyNewDesiredV2(d *protocol.DesiredV2, raw []byte) (agentAck, bool) {
+	if !agentV2FenceAccepts(d.Revision) {
+		return agentAck{Revision: d.Revision, Kind: "desired-v2", Error: fmt.Sprintf("stale or duplicate revision %s", d.Revision)}, false
 	}
+	if raw != nil {
+		if err := agentMutateState(func(st *agentPersistedState) {
+			st.DesiredV2Raw = append([]byte(nil), raw...)
+			st.DesiredStatus = "pending"
+		}); err != nil {
+			log.Printf("[agent] cannot persist v2 desired: %v", err)
+		}
+	}
+	return agentApplyAdmittedDesiredV2(d), true
+}
+
+// agentApplyAdmittedDesiredV2 converges the host without checking the fence.
+// Only admitted revisions and replay of the agent's own journal reach here;
+// replay must be able to reapply its exact revision after a restart.
+func agentApplyAdmittedDesiredV2(d *protocol.DesiredV2) agentAck {
+	ack := agentAck{Revision: d.Revision, OK: true, Kind: "desired-v2"}
 	mgr, bal, err := agentV2RuntimeRef()
 	if err != nil {
 		ack.OK = false
@@ -290,8 +293,8 @@ func agentApplyDesiredV2Fenced(d *protocol.DesiredV2, fence bool) agentAck {
 	balDoc.Forwards = forwards
 	bal.Reconcile(&balDoc)
 
-	// 4. Record the applied revision (boot replay + fencing depend on
-	// it; agentRecordAck does the same for the online path).
+	// 4. Record successful apply before sending the ack (boot replay and
+	// reconnect fencing must not depend on the controller connection).
 	agentV2RecordApplied(d.Revision)
 	if err := agentMutateState(func(st *agentPersistedState) {
 		st.AppliedRevision = d.Revision

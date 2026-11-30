@@ -313,6 +313,9 @@ func agentResumeNodeBundle(bundle string) (matrixNodeApplyResult, error) {
 // and acks it. Failures before the first connection also stay pending: once
 // the controller is reachable the desired is retried and its ack delivered.
 func agentReconcilePending(link agentLink) {
+	// Reconnect can race with a live delivery. Select the journal under
+	// the apply lock so the fence bypass cannot replay a superseded snapshot.
+	agentMu.Lock()
 	st := agentLoadState()
 	// v2 replay first (same contract, no panel needed): the last v2
 	// desired document is re-applied through the engine Manager +
@@ -326,21 +329,18 @@ func agentReconcilePending(link agentLink) {
 		var d agentDesiredV2
 		if err := json.Unmarshal(st.DesiredV2Raw, &d); err == nil && d.Revision != "" {
 			log.Printf("[agent] boot replay of v2 desired revision %s (no controller needed)", d.Revision)
-			agentMu.Lock()
-			ack := agentApplyDesiredV2Fenced(&d, false)
-			agentMu.Unlock()
-			if ack.OK {
-				agentRecordAck(d.Revision, ack)
+			if ack := agentApplyAdmittedDesiredV2(&d); ack.OK {
+				agentRecordV2Ack(ack)
 			} else {
 				log.Printf("[agent] offline v2 reconcile of revision %s stays pending (retries after connect): %s", d.Revision, ack.Error)
 			}
 		}
 	}
 	if st.Desired == nil || st.DesiredStatus != "pending" {
+		agentMu.Unlock()
 		return
 	}
 	d := *st.Desired
-	agentMu.Lock()
 	ack := agentApplyDesired(link, &d)
 	agentMu.Unlock()
 	if link == nil {
@@ -358,7 +358,7 @@ func agentReconcilePending(link agentLink) {
 	agentRecordAck(d.Revision, ack)
 }
 
-// agentRecordAck journals the ack outcome: ok → applied (revision advanced),
+// agentRecordAck journals the v1 ack outcome: ok → applied (revision advanced),
 // deferred → stays pending, anything else → failed with the error recorded.
 // A superseded desired (a newer one arrived meanwhile) is never clobbered.
 func agentRecordAck(revision string, ack agentAck) {

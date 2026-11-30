@@ -170,7 +170,8 @@ func TestTunnelHealthSwitchHook(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "\tgo runTunnelHealthOnce()\n\n\treturn outMsg.String(), nil") {
+	source := strings.ReplaceAll(string(b), "\r\n", "\n")
+	if !strings.Contains(source, "\tgo runTunnelHealthOnce()\n\n\treturn outMsg.String(), nil") {
 		t.Error("switchTunnelEngine must `go runTunnelHealthOnce()` just before its success return")
 	}
 	resetTunnelHealth()
