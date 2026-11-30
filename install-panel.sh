@@ -1775,9 +1775,9 @@ menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
 
 run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
     # colors only on a real terminal — FORCE_MENU test runs stay greppable
-    local c_box="" c_hi="" c_dim="" c_off="" rb=""
+    local c_box="" c_hi="" c_off="" rb=""
     if [[ -t 1 ]]; then
-        c_box=$'\e[1;36m' c_hi=$'\e[1;32m' c_dim=$'\e[2m' c_off=$'\e[0m'
+        c_box=$'\e[1;36m' c_hi=$'\e[1;32m' c_off=$'\e[0m'
     fi
     local installed=0 iver="" default_choice=1 choice=""
     if [[ -f "$UNIT" || -x "$BIN" ]]; then
@@ -1792,9 +1792,8 @@ run_menu() { # sets UNINSTALL/PURGE/UPGRADE/DOMAIN; rc 1 = default quick install
     while :; do
         if [[ $installed -eq 1 ]]; then
             printf '%s  already installed: %s%s\n' "$c_hi" "${iver:-version unknown}" "$c_off"
-            printf '%s  (1 = reinstall/repair in domain mode; Enter preselects 3 = upgrade)%s\n' "$c_dim" "$c_off"
         fi
-        printf "  %s1%s) Install panel — domain mode (nginx + Let's Encrypt on 443) — prompts for the domain\n" "$c_hi" "$c_off"
+        printf "  %s1%s) Install panel\n" "$c_hi" "$c_off"
         printf "  %s2%s) Uninstall / purge\n" "$c_hi" "$c_off"
         printf "  %s3%s) Upgrade (existing install)\n" "$c_hi" "$c_off"
         printf "  %s0%s) Exit\n" "$c_hi" "$c_off"
