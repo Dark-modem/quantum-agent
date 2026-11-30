@@ -69,6 +69,9 @@ export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive
 
 SCRIPT_NAME="install-agent.sh"
+# The installer's OWN version — independent of the agent release it installs
+# (same contract as install-panel.sh; `--script-version` prints it).
+SCRIPT_VERSION="v1.2.0"
 REPO="Dark-modem/quantum-agent"
 BIN="/usr/local/bin/quantum-agent"
 UNIT="/etc/systemd/system/gre-agent.service"   # legacy unit name kept: the
@@ -103,7 +106,7 @@ SSH_PORT="" ENABLE_FIREWALL=0 WITH_FAIL2BAN=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONL
 OPEN_RULES=()
 UNINSTALL=0 PURGE=0 UPGRADE=0
 
-usage() { sed -n '2,40p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,41p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -123,6 +126,7 @@ while [[ $# -gt 0 ]]; do
         --check)         CHECK_ONLY=1; shift;;
         --verify-only)   VERIFY_ONLY=1; shift;;
         --yes)           ASSUME_YES=1; shift;;
+        --script-version) printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0;;
         --uninstall)     UNINSTALL=1; shift;;
         --purge)         PURGE=1; UNINSTALL=1; shift;;
         --upgrade)       UPGRADE=1; shift;;
@@ -175,9 +179,14 @@ detect_ssh_port() {
         if ssh_banner_ok "$cand"; then printf '%s' "$cand"; return 0; fi
     done
     if have ss; then
+        # `ss -tln` carries NO process names (names need -p, root-only and
+        # shaped differently across iproute2/busybox) — the old
+        # awk '/sshd|ssh/' filter therefore never matched a single port.
+        # Banner-check the listening ports themselves, bounded.
         while read -r port; do
+            [[ -n "$port" ]] || continue
             if ssh_banner_ok "$port"; then printf '%s' "$port"; return 0; fi
-        done < <(trun 10 ss -tln 2>/dev/null | awk '/sshd|ssh/ {split($4,a,":"); print a[length(a)]}' | sort -u)
+        done < <(trun 10 ss -tln 2>/dev/null | awk 'NR>1 {split($4,a,":"); print a[length(a)]}' | sort -un | head -20)
     fi
     return 1
 }
@@ -289,7 +298,11 @@ normalize_server_url() {
     fi
     # Discovery: the initial-admin-password file (RUNBOOK-FA 2.4) embeds the
     # full panel URL including the base path — use it when present.
-    if [[ "$url" != */*/* && -f "/etc/quantum-panel/initial-admin-password" ]]; then
+    # "no base path given" means nothing AFTER the host part. Never test the
+    # URL for */*/* — every https:// URL matches that pattern (the discovery
+    # below was dead code until the 2026-11-30 review).
+    local hostpart="${url#*://}"
+    if [[ "$hostpart" != */* && -f "/etc/quantum-panel/initial-admin-password" ]]; then
         local discovered
         discovered="$(trun 5 grep -oE 'https://[^[:space:]]+' /etc/quantum-panel/initial-admin-password 2>/dev/null | head -1 || true)"
         if [[ -n "$discovered" ]]; then
@@ -432,6 +445,22 @@ fw_enable_gated() {
     info "ufw enabled with default-deny incoming (SSH ${ssh_port}/tcp verified before and after)"
 }
 
+# fw_revoke_ours: delete ONLY the firewall allows this installer tagged
+# (comment quantum:installer:…). Untagged/foreign rules are never touched.
+fw_revoke_ours() {
+    have ufw || return 0
+    local out spec
+    out="$(trun 15 ufw status 2>/dev/null || true)"
+    [[ "$out" == *"quantum:installer:"* ]] || return 0
+    while read -r spec; do
+        [[ -n "$spec" ]] || continue
+        trun 30 ufw delete allow "$spec" >/dev/null 2>&1 \
+            && info "removed the ufw allow ${spec} (quantum-tagged)" \
+            || warn "could not remove the ufw allow ${spec} — check: ufw status"
+    done < <(printf '%s\n' "$out" | grep -F "quantum:installer:" | awk '{print $1}' | sort -u)
+    return 0
+}
+
 firewall_step() {
     local ssh_port
     ssh_port="$(detect_ssh_port)" || { warn "cannot detect the SSH port; firewall door skipped (panel desired state can add it later)"; ssh_port=""; }
@@ -486,7 +515,10 @@ SYSCTL
         cp -a "$tmp" "$SYSCTL_FILE"
         chmod 0644 "$SYSCTL_FILE"
     fi
-    # Apply + read EVERY key back (nothing silent — the setup.sh discipline).
+    # Apply FIRST, then read EVERY key back: a pre-apply read only reports
+    # the OLD kernel state and warned about keys that were about to stick.
+    trun 15 sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1 \
+        || warn "sysctl -p $SYSCTL_FILE reported errors — each key is read back below"
     local key want got rc=0
     while IFS= read -r line; do
         [[ "$line" =~ ^#|^$ ]] && continue
@@ -497,10 +529,8 @@ SYSCTL
             rc=1
         fi
     done < "$SYSCTL_FILE"
-    if [[ $rc -eq 0 ]]; then info "sysctl drop-in applied and read back cleanly"; else
-        set +e; trun 15 sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; set -e
-        warn "some sysctl keys needed an explicit re-apply; see warnings above"
-    fi
+    [[ $rc -eq 0 ]] && info "sysctl drop-in applied and read back cleanly" \
+        || warn "some sysctl keys did not stick — see warnings above"
 }
 
 journald_step() {
@@ -744,16 +774,22 @@ agent_uninstall() {
         iptables -N FRPDRV_ACCT_IN 2>/dev/null && iptables -X FRPDRV_ACCT_IN 2>/dev/null || true
         iptables -N FRPDRV_ACCT_OUT 2>/dev/null && iptables -X FRPDRV_ACCT_OUT 2>/dev/null || true
     fi
-    rm -f /etc/systemd/journald.conf.d/quantum-persistent.conf 2>/dev/null && info "removed the journald drop-in"
+    rm -f /etc/systemd/journald.conf.d/99-quantum-persistent.conf 2>/dev/null \
+        && info "removed the journald drop-in"
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi
     for f in "$BIN" "${BIN}.bak" "${BIN}.new"; do
         [[ -f "$f" ]] && { rm -f "$f" && info "removed $f"; }
     done
-    # the fail2ban jail installed by --with-fail2ban
-    if [[ -f /etc/fail2ban/jail.d/quantum-ssh.local ]]; then
-        rm -f /etc/fail2ban/jail.d/quantum-ssh.local && info "removed the quantum fail2ban jail"
-        systemctl reload fail2ban 2>/dev/null || true
-    fi
+    # the fail2ban jail installed by --with-fail2ban (current name; the old
+    # quantum-ssh.local is removed too, for boxes installed before the rename)
+    for jail in /etc/fail2ban/jail.d/quantum-hardening.local /etc/fail2ban/jail.d/quantum-ssh.local; do
+        if [[ -f "$jail" ]]; then
+            rm -f "$jail" && info "removed $jail"
+            systemctl reload fail2ban 2>/dev/null || true
+        fi
+    done
+    # and the firewall allows this installer tagged (ssh + declared ports)
+    fw_revoke_ours
     if [[ $PURGE -eq 1 ]]; then
         for d in "$AGENT_DIR" /var/lib/quantum-agent; do
             [[ -d "$d" ]] && { rm -rf "$d" && info "purged $d"; }
@@ -811,7 +847,7 @@ if [[ $UPGRADE -eq 1 ]]; then
     fi
     exit 0
 fi
-info "installing quantum-agent (arch $(arch_tag), version ${VERSION})"
+info "installing quantum-agent (arch $(arch_tag), version ${VERSION}; installer ${SCRIPT_VERSION})"
 install_binary
 # Binary + checksum verified (fetch_binary dies on mismatch BEFORE this
 # point): only NOW do we require systemd for the unit/service work.
