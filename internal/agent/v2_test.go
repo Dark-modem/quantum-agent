@@ -114,6 +114,130 @@ func TestApplyDesiredV2RevisionFencing(t *testing.T) {
 	}
 }
 
+func TestAgentV2RejectedRevisionKeepsBootJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name, revision string
+	}{{"stale", "1"}, {"duplicate", testDesiredV2().Revision}} {
+		t.Run(tc.name, func(t *testing.T) {
+			agentLab(t)
+			registerV2TestDriver(t)
+			ws := newFakeBlockingWS()
+			s := newAgentSession(&agentRuntime{start: time.Now()}, ws)
+			s.version = agentProtoVersionV2
+
+			d := testDesiredV2()
+			d.Tunnels = d.Tunnels[:1] // only the in-process fake engine
+			want := mustJSONRaw(d)
+			s.handleDesiredV2(want)
+			if st := agentLoadState(); st.DesiredStatus != "applied" || st.AppliedRevision != d.Revision {
+				t.Fatalf("initial state = %s/%s, want applied/%s", st.DesiredStatus, st.AppliedRevision, d.Revision)
+			}
+
+			next := d
+			next.Revision = tc.revision
+			s.handleDesiredV2(mustJSONRaw(next))
+			ack := checkV2DesiredReply(t, ws, 2, next.Revision, d.Revision, false)
+			if !strings.Contains(ack.Error, "stale or duplicate revision") {
+				t.Fatalf("rejected ack: %+v", ack)
+			}
+			st := agentLoadState()
+			if string(st.DesiredV2Raw) != string(want) || st.DesiredStatus != "applied" || st.AppliedRevision != d.Revision ||
+				st.LastAck == nil || !st.LastAck.OK || st.LastAck.Revision != d.Revision {
+				t.Errorf("rejected delivery changed boot journal: same document=%t status=%q applied=%q last ack=%+v",
+					string(st.DesiredV2Raw) == string(want), st.DesiredStatus, st.AppliedRevision, st.LastAck)
+			}
+
+			resetV2Runtime() // simulate a restart with just the on-disk state
+			registerV2TestDriver(t)
+			agentReconcilePending(nil)
+			mgr, _, err := agentV2RuntimeRef()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := mgr.Instance(d.Tunnels[0].ID); !ok {
+				t.Error("boot replay did not restore the accepted tunnel")
+			}
+		})
+	}
+}
+
+// delayingV2AckWS lets a second session finish its delivery before the first
+// session returns from writing its ack, without real sockets or sleeps.
+type delayingV2AckWS struct {
+	*fakeBlockingWS
+	beforeAck func()
+}
+
+func (ws *delayingV2AckWS) WriteMessage(typ int, data []byte) error {
+	if beforeAck := ws.beforeAck; beforeAck != nil {
+		ws.beforeAck = nil
+		beforeAck()
+	}
+	return ws.fakeBlockingWS.WriteMessage(typ, data)
+}
+
+func TestAgentV2LateAckKeepsLatestJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ok   bool
+	}{{"success", true}, {"failure", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			agentLab(t)
+			registerV2TestDriver(t)
+			rt := &agentRuntime{start: time.Now()}
+			ws1 := &delayingV2AckWS{fakeBlockingWS: newFakeBlockingWS()}
+			ws2 := newFakeBlockingWS()
+			s1, s2 := newAgentSession(rt, ws1), newAgentSession(rt, ws2)
+			s1.version, s2.version = agentProtoVersionV2, agentProtoVersionV2
+
+			first, second := testDesiredV2(), testDesiredV2()
+			first.Tunnels, second.Tunnels = first.Tunnels[:1], second.Tunnels[:1]
+			second.Revision = "1796470000000000200"
+			if !tc.ok {
+				first.Tunnels[0].ID = "" // reject during apply, not at the revision fence
+			}
+			want := mustJSONRaw(second)
+			ws1.beforeAck = func() {
+				if st := agentLoadState(); !tc.ok && st.DesiredStatus != "pending" {
+					t.Errorf("before sending a failed apply ack, status = %q, want pending", st.DesiredStatus)
+				}
+				s2.handleDesiredV2(want)
+			}
+			s1.handleDesiredV2(mustJSONRaw(first))
+			checkV2DesiredReply(t, ws2, 0, second.Revision, second.Revision, true)
+			checkV2DesiredReply(t, ws1.fakeBlockingWS, 0, first.Revision, second.Revision, tc.ok)
+			st := agentLoadState()
+			if string(st.DesiredV2Raw) != string(want) || st.DesiredStatus != "applied" || st.AppliedRevision != second.Revision ||
+				st.LastAck == nil || !st.LastAck.OK || st.LastAck.Revision != second.Revision {
+				t.Errorf("late ack changed newer journal: same document=%t status=%q applied=%q last ack=%+v",
+					string(st.DesiredV2Raw) == string(want), st.DesiredStatus, st.AppliedRevision, st.LastAck)
+			}
+		})
+	}
+}
+
+func checkV2DesiredReply(t *testing.T, ws *fakeBlockingWS, offset int, revision, applied string, ok bool) agentAck {
+	t.Helper()
+	if len(ws.writes) != offset+2 {
+		t.Fatalf("writes = %d, want %d (including ack and heartbeat)", len(ws.writes), offset+2)
+	}
+	v, typ, raw, err := protocol.DecodeAny(ws.writes[offset])
+	var ack agentAck
+	if err != nil || v != agentProtoVersionV2 || typ != agentMsgAck || json.Unmarshal(raw, &ack) != nil ||
+		ack.OK != ok || ack.Revision != revision {
+		t.Fatalf("expected v2 ack for %s (ok=%t), got %+v (decode error: %v)", revision, ok, ack, err)
+	}
+	v, typ, raw, err = protocol.DecodeAny(ws.writes[offset+1])
+	var hb agentHeartbeatV2
+	if err != nil || v != agentProtoVersionV2 || typ != agentMsgHeartbeat || json.Unmarshal(raw, &hb) != nil || hb.State == nil {
+		t.Fatalf("expected v2 heartbeat (decode error: %v)", err)
+	}
+	if hb.State.AppliedRevision != applied {
+		t.Errorf("heartbeat for ack %s reported applied revision %q, want %q", revision, hb.State.AppliedRevision, applied)
+	}
+	return ack
+}
+
 func testDesiredV2() protocol.DesiredV2 {
 	return protocol.DesiredV2{
 		Revision: "1796470000000000100",

@@ -372,7 +372,11 @@ func (s *agentSession) deliver(typ string, raw json.RawMessage) {
 // receive loop (which runs in its own goroutine). It returns when the
 // session ends; a nil error means graceful shutdown.
 func (s *agentSession) serve(ctx context.Context) error {
-	go s.readLoop()
+	// The reader decodes welcome using the offered version, then waits for
+	// serve to publish the negotiated version before reading the next frame.
+	s.version = agentMaxProtoVersion
+	handshakeDone := make(chan struct{})
+	go s.readLoop(handshakeDone)
 	defer func() {
 		s.doneOnce.Do(func() { close(s.done) })
 		_ = s.ws.Close()
@@ -405,7 +409,6 @@ func (s *agentSession) serve(ctx context.Context) error {
 	// and answers with a welcome payload carrying the session version.
 	// A v1-only panel would reject the V2 envelope — the agent then
 	// retries with a V1 envelope (downgrade on rejection).
-	s.version = agentMaxProtoVersion
 	if err := s.send(agentMsgHello, hello); err != nil {
 		s.fail(err)
 		return s.err()
@@ -437,6 +440,7 @@ func (s *agentSession) serve(ctx context.Context) error {
 	s.welcomed = true
 	log.Printf("[agent] connected to %s (controller %s)", agentWSURL(s.ident), w.Server)
 	s.rt.recordWS(true, "")
+	close(handshakeDone)
 
 	// Finish whatever the last session left pending and ack it.
 	agentOpsWG.Add(1)
@@ -463,7 +467,7 @@ func (s *agentSession) serve(ctx context.Context) error {
 // runs in its own goroutines so the register round-trip and multi-second
 // commands never block the protocol. Unknown types are ignored (forward
 // compat); protocol/JSON errors drop the connection.
-func (s *agentSession) readLoop() {
+func (s *agentSession) readLoop(handshakeDone <-chan struct{}) {
 	for {
 		_, raw, err := s.ws.ReadMessage()
 		if err != nil {
@@ -475,6 +479,20 @@ func (s *agentSession) readLoop() {
 			log.Printf("[agent] dropping connection: %v", derr)
 			s.fail(derr)
 			return
+		}
+		if handshakeDone != nil {
+			if typ != agentMsgWelcome {
+				s.fail(fmt.Errorf("expected controller welcome, got %s", typ))
+				return
+			}
+			s.deliver(typ, data)
+			select {
+			case <-handshakeDone:
+				handshakeDone = nil
+			case <-s.done:
+				return
+			}
+			continue
 		}
 		switch typ {
 		case agentMsgDesired:

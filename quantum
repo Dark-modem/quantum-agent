@@ -4,11 +4,20 @@
 #
 #   quantum            → interactive menu
 #   quantum status     → service/version/URLs/cert, no menu
-#   quantum update     → check GitHub for a newer release and self-update
-#                        (runs the official one-liner; it upgrades the panel
-#                        binary AND refreshes this script + the stored
-#                        installer, then shows the installer menu)
+#   quantum update     → upgrade the PANEL to the newest release (official
+#                        one-liner; also refreshes this script + the stored
+#                        installer)
+#   quantum account    → show the admin username + login URL, then change
+#                        the username or set a new password (root; the
+#                        password is stored hashed and cannot be displayed,
+#                        only replaced)
 #   quantum version    → print this script's version
+#
+# SELF-UPDATE ON CALL (human order 2026-11-30): every invocation as root first
+# refreshes THIS script from the newest release — checksum-verified against the
+# release's checksums.txt, atomically installed, then re-exec'd — so the menu
+# is never a stale console. QUANTUM_NO_SELF_UPDATE=1 opts out; non-root runs
+# skip it silently (they cannot write /usr/local/bin).
 #
 # Everything here is READ-ONLY unless you choose an action in the menu.
 # Every binary call is timeout-bounded; the menu never breaks on a command
@@ -18,11 +27,12 @@ set -uo pipefail
 export LC_ALL=C
 
 SCRIPT_NAME="quantum"
-QUANTUM_VERSION="v1.0.0-alpha.10"
+QUANTUM_VERSION="v1.0.0-alpha.19"
 REPO="Dark-modem/quantum-panel"
 INSTALL_SH_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
-PANEL_DIR="/etc/quantum-panel"
-BIN="/usr/local/bin/quantum-panel"
+# test overrides only (production defaults unchanged)
+PANEL_DIR="${QUANTUM_PANEL_DIR:-/etc/quantum-panel}"
+BIN="${QUANTUM_PANEL_BIN:-/usr/local/bin/quantum-panel}"
 PANEL_UNIT="quantum-panel.service"
 STORED_INSTALLER="${PANEL_DIR}/install-panel.sh"
 LOGIN_URL_FILE="${PANEL_DIR}/initial-login-url"
@@ -66,7 +76,13 @@ print_banner() {
     printf '%s  ┌──────────────────────────────────────────────┐%s\n' "$C_BOX" "$C_OFF"
     printf '%s  │   QUANTUM  —  MANAGEMENT CONSOLE             │%s\n' "$C_BOX" "$C_OFF"
     printf '%s  └──────────────────────────────────────────────┘%s\n' "$C_BOX" "$C_OFF"
-    printf '%s  console %s%s\n\n' "$C_DIM" "$QUANTUM_VERSION" "$C_OFF"
+    local pv=""
+    if [[ -x "$BIN" ]]; then pv="$(panel_version | awk '{print $2}')"; fi
+    printf '%s  console %s%s\n' "$C_DIM" "$QUANTUM_VERSION" "$C_OFF"
+    if [[ -n "$pv" && "$pv" != "$QUANTUM_VERSION" ]]; then
+        printf '%s  panel   %s  (differs — [2] updates it)%s\n' "$C_DIM" "$pv" "$C_OFF"
+    fi
+    printf '\n'
 }
 
 not_installed() {
@@ -77,6 +93,133 @@ not_installed() {
 
 panel_version() {
     trun 10 "$BIN" version 2>/dev/null | head -1 || true
+}
+
+fetch() { # url dest
+    if have curl; then trun 30 curl -fsSL "$1" -o "$2"
+    elif have wget; then trun 30 wget -qO "$2" "$1"
+    else return 1; fi
+}
+
+release_tag() { # newest tag on GitHub INCLUDING pre-releases
+    local j
+    j="$(trun 8 curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null)" || return 1
+    printf '%s' "$(printf '%s' "$j" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+}
+
+latest_tag() { # newest tag, cached in a file for 5 minutes
+    # (a shell variable cannot cache this: callers use $(latest_tag), which is
+    # a subshell — the console and the stored-installer refresh share ONE API
+    # call per run instead of two.)
+    local f tag ts t
+    f="${QUANTUM_STAMP:-/var/lib/quantum-panel/.console-check}.latest"
+    if [[ -s "$f" ]]; then
+        read -r tag ts < "$f" 2>/dev/null || true
+        if [[ -n "${tag:-}" && $(( $(date +%s) - ${ts:-0} )) -lt 300 ]]; then
+            printf '%s' "$tag"; return 0
+        fi
+    fi
+    t="$(release_tag)" || return 1
+    printf '%s %s\n' "$t" "$(date +%s)" > "$f" 2>/dev/null || true
+    printf '%s' "$t"
+}
+
+refresh_stored_installer() {
+    # The console's option [5] runs /etc/quantum-panel/install-panel.sh, and
+    # THAT copy only changed when the installer ran — so after a console
+    # self-update the menu still said "installer v1.6.2" and looked stale
+    # (2026-11-30 field report). Keep the stored installer on the same release
+    # as the console: checksum-verified, atomic, once per release tag.
+    [[ ${QUANTUM_NO_SELF_UPDATE:-0} == 1 ]] && return 0
+    if [[ $EUID -ne 0 && ${QUANTUM_SELF_UPDATE_FORCE:-0} != 1 ]]; then return 0; fi
+    [[ -d "$PANEL_DIR" && -x "$STORED_INSTALLER" ]] || return 0
+    have curl || have wget || return 0
+    local latest stamp tmp sums want got
+    latest="$(latest_tag)" || return 0
+    [[ "$latest" =~ ^v[0-9] ]] || return 0
+    stamp="${QUANTUM_STAMP:-/var/lib/quantum-panel/.console-check}.installer"
+    if [[ -r "$stamp" ]] && [[ "$(trun 5 head -1 "$stamp" 2>/dev/null || true)" == "$latest" ]]; then
+        return 0
+    fi
+    tmp="$(mktemp "${PANEL_DIR}/.installer-update.XXXXXX" 2>/dev/null)" || return 0
+    sums="$(mktemp -t quantum-sums.XXXXXX)" || { rm -f "$tmp"; return 0; }
+    if ! fetch "https://github.com/${REPO}/releases/download/${latest}/install-panel.sh" "$tmp" \
+       || ! fetch "https://github.com/${REPO}/releases/download/${latest}/checksums.txt" "$sums"; then
+        rm -f "$tmp" "$sums"
+        return 0
+    fi
+    want="$(awk '$2 ~ /(^|\/)install-panel\.sh$/ {print $1; exit}' "$sums")"
+    got="$(trun 60 sha256sum "$tmp" | awk '{print $1}')"
+    rm -f "$sums"
+    if [[ -z "$want" || "$want" != "$got" ]]; then
+        rm -f "$tmp"
+        warn "stored installer: checksum mismatch — keeping the current copy"
+        return 0
+    fi
+    chmod 0755 "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    if mv -f "$tmp" "$STORED_INSTALLER" 2>/dev/null; then
+        mkdir -p "$(dirname "$stamp")" 2>/dev/null || true
+        printf '%s\n' "$latest" > "$stamp" 2>/dev/null || true
+        info "stored installer refreshed: $latest"
+    else
+        rm -f "$tmp"
+    fi
+    return 0
+}
+
+self_update_console() { # "$@" = the original args, replayed after the swap
+    # Refresh the CONSOLE script itself, on every call (root only). Fail-soft
+    # everywhere: no network, no write access or a checksum mismatch just
+    # leaves the current console in place — the menu must always open.
+    [[ ${QUANTUM_NO_SELF_UPDATE:-0} == 1 || ${QUANTUM_SELF_UPDATED:-0} == 1 ]] && return 0
+    if [[ $EUID -ne 0 && ${QUANTUM_SELF_UPDATE_FORCE:-0} != 1 ]]; then return 0; fi
+    have curl || have wget || return 0
+    local target latest dir tmp sums want got stamp cached seen
+    # A negative result is cached for 6h: an offline box must not eat a network
+    # timeout on every single `quantum` call (the API is hit once per six hours
+    # when already current).
+    stamp="${QUANTUM_STAMP:-/var/lib/quantum-panel/.console-check}"
+    if [[ -s "$stamp" ]]; then
+        read -r cached seen < "$stamp" 2>/dev/null || true
+        if [[ "${cached:-}" == "$QUANTUM_VERSION" && $(( $(date +%s) - ${seen:-0} )) -lt 21600 ]]; then
+            return 0
+        fi
+    fi
+    target="$(command -v -- "${0##*/}" 2>/dev/null || true)"
+    [[ -n "$target" ]] || target="$0"
+    target="$(readlink -f "$target" 2>/dev/null || printf '%s' "$target")"
+    dir="$(dirname "$target")"
+    [[ -d "$dir" && -w "$dir" ]] || return 0
+    latest="$(latest_tag)" || return 0
+    [[ "$latest" =~ ^v[0-9] ]] || return 0
+    if [[ "$latest" == "$QUANTUM_VERSION" ]]; then
+        mkdir -p "$(dirname "$stamp")" 2>/dev/null || true
+        printf '%s %s\n' "$QUANTUM_VERSION" "$(date +%s)" > "$stamp" 2>/dev/null || true
+        return 0
+    fi
+    tmp="$(mktemp "${dir}/.quantum-update.XXXXXX" 2>/dev/null)" || return 0
+    sums="$(mktemp -t quantum-sums.XXXXXX)" || { rm -f "$tmp"; return 0; }
+    if ! fetch "https://github.com/${REPO}/releases/download/${latest}/quantum" "$tmp" \
+       || ! fetch "https://github.com/${REPO}/releases/download/${latest}/checksums.txt" "$sums"; then
+        rm -f "$tmp" "$sums"
+        warn "console self-update: download failed — staying on $QUANTUM_VERSION"
+        return 0
+    fi
+    want="$(awk '$2 ~ /(^|\/)quantum$/ {print $1; exit}' "$sums")"
+    got="$(trun 60 sha256sum "$tmp" | awk '{print $1}')"
+    rm -f "$sums"
+    if [[ -z "$want" || "$want" != "$got" ]]; then
+        rm -f "$tmp"
+        warn "console self-update: checksum mismatch — NOT replacing the console"
+        return 0
+    fi
+    chmod 0755 "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    if mv -f "$tmp" "$target" 2>/dev/null; then
+        printf '[ quantum ] console %s -> %s (self-update)\n' "$QUANTUM_VERSION" "$latest"
+        exec env QUANTUM_SELF_UPDATED=1 "$target" "$@"
+    fi
+    rm -f "$tmp"
+    return 0
 }
 
 panel_base() {
@@ -92,7 +235,12 @@ login_url() {
         local base tls
         base="$(panel_base)"
         tls="$(GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.environ["GRE_PANEL_DIR"]+"/panel.json")).get("tls_port",7443))' 2>/dev/null || echo 7443)"
-        [[ -n "$base" ]] && printf 'https://<host>:%s/%s/\n' "$tls" "$base"
+        if [[ -n "$base" ]]; then
+            # a copyable URL: the real host address, not the <host> literal
+            local ip=""
+            ip="$(trun 5 hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i !~ /^127\./) {print $i; exit}}' || true)"
+            printf 'https://%s:%s/%s/\n' "${ip:-<host>}" "$tls" "$base"
+        fi
     fi
 }
 
@@ -115,24 +263,130 @@ do_status() {
     fi
 }
 
-do_update() {
-    local latest own
+panel_json_field() { # key default
+    local key="$1" def="$2" v=""
+    if have python3 && [[ -f "${PANEL_DIR}/panel.json" ]]; then
+        v="$(GRE_PANEL_DIR="$PANEL_DIR" PD_KEY="$key" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get(os.environ["PD_KEY"]) or "")' 2>/dev/null || true)"
+    fi
+    printf '%s' "${v:-$def}"
+}
+
+panel_set_username() { # new — write panel.json's username (json, not sed)
+    local u="$1"
+    have python3 || return 1
+    GRE_PANEL_DIR="$PANEL_DIR" NEW_USER="$u" trun 10 python3 -c 'import json,os; p=os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"); c=json.load(open(p)); c["username"]=os.environ["NEW_USER"]; json.dump(c, open(p,"w"), indent=2)' 2>/dev/null
+}
+
+menu_read_secret() { # prompt → MENU_REPLY (not echoed); rc 1 = no input
+    local prompt="$1" line=""
+    if [[ -t 0 ]]; then
+        printf '%s' "$prompt"
+        IFS= read -rs line || return 1
+        printf '\n'
+    elif [[ -r /dev/tty && -w /dev/tty ]] && (exec 3<>/dev/tty) 2>/dev/null; then
+        printf '%s' "$prompt" >/dev/tty 2>/dev/null || return 1
+        IFS= read -rs line </dev/tty 2>/dev/null || return 1
+        printf '\n' >/dev/tty 2>/dev/null || true
+    else
+        return 1
+    fi
+    MENU_REPLY="$line"
+    return 0
+}
+
+do_account() {
+    # SHOW + CHANGE the admin credential. The password is an argon2id hash on
+    # disk: nothing can print the plaintext back, so "show" means the username
+    # and the exact login URL, and the only honest password action is REPLACE.
+    print_banner
+    local user="" login=""
+    user="$(panel_json_field username admin)"
+    login="$(login_url)"
+    printf '%sUsername:%s %s\n' "$C_HI" "$C_OFF" "$user"
+    if [[ -n "$login" ]]; then printf '%sLogin:%s    %s\n' "$C_HI" "$C_OFF" "$login"; fi
+    printf '%sPassword:%s stored hashed (argon2id) — it cannot be shown; change it below.\n\n' "$C_HI" "$C_OFF"
+    if [[ $EUID -ne 0 ]]; then
+        warn "changes need root — run: sudo quantum"
+        return 1
+    fi
+    if ! menu_read "  [u] change username   [p] change password   [Enter] back: "; then return 0; fi
+    case "${MENU_REPLY,,}" in
+        u)
+            if ! menu_read "  new username (3-32 chars: letters, digits, . _ -): "; then return 0; fi
+            local nu="$MENU_REPLY"
+            if [[ ! "$nu" =~ ^[A-Za-z0-9._-]{3,32}$ ]]; then warn "invalid username — nothing changed"; return 1; fi
+            if panel_set_username "$nu"; then
+                info "username: ${user} -> ${nu}"
+                trun 30 systemctl restart "$PANEL_UNIT" >/dev/null 2>&1 \
+                    || warn "restart failed — check: systemctl status $PANEL_UNIT"
+                info "done — sign in with the new username"
+            else
+                warn "could not write ${PANEL_DIR}/panel.json — nothing changed"
+            fi
+            ;;
+        p)
+            local p1="" p2=""
+            if ! menu_read_secret "  new password (min 12, not shown): "; then return 0; fi
+            p1="$MENU_REPLY"
+            if [[ ${#p1} -lt 12 ]]; then warn "too short — minimum 12 characters"; return 1; fi
+            if ! menu_read_secret "  repeat the password: "; then return 0; fi
+            p2="$MENU_REPLY"
+            if [[ "$p1" != "$p2" ]]; then warn "the two passwords differ — nothing changed"; return 1; fi
+            if GRE_PANEL_DIR="$PANEL_DIR" trun 60 "$BIN" password "$p1" >/dev/null 2>&1; then
+                unset p1 p2
+                info "password changed"
+                trun 30 systemctl restart "$PANEL_UNIT" >/dev/null 2>&1 \
+                    || warn "restart failed — check: systemctl status $PANEL_UNIT"
+                info "done — sign in with the new password"
+            else
+                unset p1 p2
+                warn "the panel rejected the password (needs upper+lower+digit+symbol, min 12) — nothing changed"
+            fi
+            ;;
+        *) return 0 ;;
+    esac
+}
+
+do_update() (
+    # Root-only: the one-liner installs a systemd unit and writes /usr/local/bin.
+    if [[ $EUID -ne 0 ]]; then
+        warn "run as root: sudo quantum update"
+        return 1
+    fi
+    local latest own pv tmp rc=0
     info "checking GitHub for a newer release…"
-    latest="$(trun 20 curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+    latest="$(latest_tag)" || latest=""
     if [[ ! "$latest" =~ ^v[0-9] ]]; then
         warn "could not resolve the newest release (network?) — nothing was changed"
         return 1
     fi
     own="$QUANTUM_VERSION"
-    if [[ "$latest" == "$own" ]]; then
-        info "already up to date ($own) — nothing to do"
+    pv="$(panel_version | awk '{print $2}')"
+    # Compare the PANEL too, not only this console: a half-finished install can
+    # leave a new console on top of an old binary, and "already up to date"
+    # must not lie about that (2026-11-30 field report).
+    if [[ "$latest" == "$own" && ( -z "$pv" || "$pv" == "$latest" ) ]]; then
+        info "already up to date (console $own, panel ${pv:-unknown}) — nothing to do"
         return 0
     fi
-    info "updating: $own → $latest (the official one-liner runs; it upgrades the panel and refreshes this script)"
-    trun 900 bash -c "curl -fsSL '$INSTALL_SH_URL' | bash" || true
-    info "update run finished — re-check with: quantum status"
-}
+    info "updating to $latest (panel ${pv:-unknown}, console $own) — the official one-liner runs"
+    if ! tmp="$(mktemp -t quantum-installer.XXXXXX)"; then
+        warn "update FAILED: could not stage the installer — nothing was changed"
+        return 1
+    fi
+    trap 'rm -f -- "$tmp"' EXIT
+    # Don't let bash execute a prefix of an installer whose download failed.
+    if ! fetch "$INSTALL_SH_URL" "$tmp" || [[ ! -s "$tmp" ]]; then
+        warn "update download FAILED or returned an empty file — installer was not run"
+        return 1
+    fi
+    trun 900 bash "$tmp" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        warn "update FAILED (exit $rc) — see the output above; nothing was forced"
+        return 1
+    fi
+    info "update finished — re-check with: quantum status"
+)
 
 do_uninstall() {
     # uninstall = FULL removal (human order 2026-11-30). The only question is
@@ -149,7 +403,10 @@ main_menu() {
     local installed=0
     [[ -x "$BIN" ]] && installed=1
     [[ $installed -eq 0 ]] && not_installed
-    local rb choice
+    local rb choice sinv=""
+    if [[ -x "$STORED_INSTALLER" ]]; then
+        sinv="$(trun 10 bash "$STORED_INSTALLER" --script-version 2>/dev/null | awk '{print $2}' || true)"
+    fi
     printf -v rb '─%.0s' {1..46}
     while :; do
         print_banner
@@ -158,8 +415,9 @@ main_menu() {
         printf "  %s[2]%s %sUpdate — check GitHub and self-update%s\n" "$C_UP" "$C_OFF" "$C_UP" "$C_OFF"
         printf "  %s[3]%s %sRestart the panel service%s\n" "$C_RE" "$C_OFF" "$C_RE" "$C_OFF"
         printf "  %s[4]%s %sLive logs (journalctl -f, Ctrl+C to stop)%s\n" "$C_LG" "$C_OFF" "$C_LG" "$C_OFF"
-        printf "  %s[5]%s %sRe-run the installer menu (domain mode, etc.)%s\n" "$C_RR" "$C_OFF" "$C_RR" "$C_OFF"
-        printf "  %s[6]%s %sUninstall%s\n" "$C_UN" "$C_OFF" "$C_UN" "$C_OFF"
+        printf "  %s[5]%s %sRe-run the installer menu${sinv:+ ($sinv)}%s\n" "$C_RR" "$C_OFF" "$C_RR" "$C_OFF"
+        printf "  %s[6]%s %sAdmin credential — show username, change username / password%s\n" "$C_ST" "$C_OFF" "$C_ST" "$C_OFF"
+        printf "  %s[7]%s %sUninstall%s\n" "$C_UN" "$C_OFF" "$C_UN" "$C_OFF"
         printf "  %s[0]%s %sExit%s\n" "$C_DIM" "$C_OFF" "$C_DIM" "$C_OFF"
         printf '%s  %s%s%s\n' "$C_BOX" "$rb" "$C_BOX" "$C_OFF"
         if ! menu_read "  choose: "; then
@@ -176,18 +434,26 @@ main_menu() {
             4) trun 900 bash -c "journalctl -u $PANEL_UNIT -f --no-pager" || true ;;
             5) if [[ -x "$STORED_INSTALLER" ]]; then exec bash "$STORED_INSTALLER" --menu
                else trun 900 bash -c "curl -fsSL '$INSTALL_SH_URL' | bash" || true; fi ;;
-            6) do_uninstall ;;
+            6) do_account; menu_read "${C_DIM}  [Enter] back…${C_OFF}" || true ;;
+            7) do_uninstall ;;
             0) printf '\e[2J\e[3J\e[H'; exit 0 ;;
-            *) warn "unknown choice '${choice}' — pick 0-6" ;;
+            *) warn "unknown choice '${choice}' — pick 0-7" ;;
         esac
     done
 }
 
 case "${1:-}" in
+    version) printf '%s %s\n' "$SCRIPT_NAME" "$QUANTUM_VERSION"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+# Self-update BEFORE the action (root only, fail-soft) — re-exec replays "$@"
+# so `quantum status` stays `status` after the swap, never silently the menu.
+self_update_console "$@"
+refresh_stored_installer
+case "${1:-}" in
     status)  [[ -x "$BIN" ]] || not_installed; do_status ;;
     update)  [[ -x "$BIN" ]] || not_installed; do_update ;;
-    version) printf '%s %s\n' "$SCRIPT_NAME" "$QUANTUM_VERSION" ;;
+    account|user|passwd) [[ -x "$BIN" ]] || not_installed; do_account ;;
     menu|"") main_menu ;;
-    -h|--help) sed -n '2,20p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//' ;;
     *) warn "unknown command '${1}' — use: quantum (menu) | status | update | version"; exit 2 ;;
 esac

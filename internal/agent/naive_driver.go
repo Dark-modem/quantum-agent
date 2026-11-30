@@ -57,11 +57,11 @@ type naiveParams struct {
 	Password   string `json:"password"`
 	// the h2 connection multiplexing (BackPack's measured fix: 1-16 — the
 	// naiveproxy config "concurrency" key).
-	Concurrency int    `json:"concurrency,omitempty"`
+	Concurrency int `json:"concurrency,omitempty"`
 	// the end hosting the naive SERVER half (the sing-box naive inbound —
 	// a different engine). The naive driver runs CLIENT-ONLY on the
 	// non-server end.
-	ServerSide  string `json:"server_side,omitempty"`
+	ServerSide string `json:"server_side,omitempty"`
 }
 
 func (p naiveParams) naiveArtifactPin() (name, sha256Hex, sigB64 string, err error) {
@@ -149,8 +149,9 @@ func NewNaiveDriver() *NaiveDriver {
 func (d *NaiveDriver) ID() string { return naiveID }
 
 func (d *NaiveDriver) Describe() engine.EngineInfo {
+	// This is the client. Pair it with a sing-box naive inbound on the server.
 	return engine.EngineInfo{ID: naiveID, Version: panelVersion,
-		ParamsSchema: json.RawMessage(`{"version":"","artifact":"..{arch}..","listen_port":0,"remote_host":"","remote_port":0,"username":"","password":"","concurrency":0} — CLIENT-ONLY (the naiveproxy server mode is the Caddy forwardproxy fork, not this binary); the server half = engine:singbox protocol=naive inbound (the engines compose)}`)}
+		ParamsSchema: json.RawMessage(`{"version":"","artifact":"..{arch}..","listen_port":0,"remote_host":"","remote_port":0,"username":"","password":"","concurrency":0}`)}
 }
 
 func (d *NaiveDriver) EnsureBinary(ctx context.Context) (string, error) { return "", nil }
