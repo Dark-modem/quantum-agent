@@ -89,7 +89,8 @@
 #         [--generate-password]) [--version latest|vX.Y.Z]
 #        [--binary FILE [--checksum SHA256]] [--no-start] [--check] [--yes]
 #        [--domain panel.example.com]        # nginx + ACME reverse proxy
-#        [--uninstall [--purge-ssl]] [--upgrade] [--verify-only]
+#        [--uninstall [--purge-ssl]] [--upgrade] [--verify-only] [--script-version]
+#   The installer has its OWN version (SCRIPT_VERSION), independent of the panel.
 #   --uninstall removes EVERYTHING Quantum owns (binary, unit, config, data,
 #   nginx vhosts, hardening, swap, user, console). Let's Encrypt SSL certs are
 #   KEPT by default (issuance is rate-limited) — --purge-ssl deletes them too.
@@ -106,6 +107,10 @@ export LC_ALL=C
 export DEBIAN_FRONTEND=noninteractive
 
 SCRIPT_NAME="install-panel.sh"
+# The installer's OWN version — independent of the panel release it installs
+# (human order 2026-11-30: the script evolves on its own line). Bump on every
+# installer change; `--script-version` prints it.
+SCRIPT_VERSION="v1.1.0"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 UNIT="/etc/systemd/system/quantum-panel.service"
@@ -332,7 +337,7 @@ UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
 MENU_REQUESTED=0
 PANEL_BASE=""   # the UI base path the PANEL actually assigned (panel.json)
 
-usage() { sed -n '2,102p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,103p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 ORIG_ARGC=$#   # the interactive menu opens ONLY for a flag-less invocation
 while [[ $# -gt 0 ]]; do
@@ -353,6 +358,7 @@ while [[ $# -gt 0 ]]; do
         --no-start)       NO_START=1; shift;;
         --check)          CHECK_ONLY=1; shift;;
         --verify-only)    VERIFY_ONLY=1; shift;;
+        --script-version) printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0;;
         --uninstall)      UNINSTALL=1; shift;;
         --purge)          UNINSTALL=1; shift;;   # legacy alias: uninstall is ALWAYS a full purge now
         --purge-ssl)      PURGE_SSL=1; UNINSTALL=1; shift;;
@@ -387,13 +393,16 @@ arch_tag() {
 }
 
 download() {
-    if have curl; then trun 300 curl -fsSL --retry 2 --connect-timeout 10 "$1" -o "$2"
+    # Iran field: mirrors may be FILTERED (packets dropped, not refused) —
+    # short connect timeout + a single retry so a dead mirror fails fast and
+    # the menu is never held hostage by the network.
+    if have curl; then trun 300 curl -fsSL --retry 1 --connect-timeout 8 "$1" -o "$2"
     else trun 300 wget -qO "$2" "$1"; fi
 }
 
 release_latest() {
     local out
-    out="$(trun 20 curl -fsSL "https://github.com/${REPO}/releases/latest" -o /dev/null -w '%{url_effective}' 2>/dev/null || true)"
+    out="$(trun 20 curl -fsSL --connect-timeout 8 "https://github.com/${REPO}/releases/latest" -o /dev/null -w '%{url_effective}' 2>/dev/null || true)"
     out="${out##*/}"
     [[ "$out" =~ ^v[0-9] ]] || return 1
     printf '%s' "$out"
@@ -1816,10 +1825,13 @@ menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
 }
 
 run_menu() { # sets UNINSTALL/PURGE_SSL/UPGRADE/DOMAIN; rc 1 = default quick install
-    # colors only on a real terminal — FORCE_MENU test runs stay greppable
-    local c_box="" c_hi="" c_off="" rb=""
+    # colors only on a real terminal — FORCE_MENU test runs stay greppable.
+    # Every button gets its OWN color (human order 2026-11-30: the menu must
+    # not look lifeless): install=green, uninstall=red, upgrade=yellow, exit=dim.
+    local c_box="" c_hi="" c_off="" c_inst="" c_unin="" c_upgr="" c_exit="" rb=""
     if [[ -t 1 ]]; then
         c_box=$'\e[1;36m' c_hi=$'\e[1;32m' c_off=$'\e[0m'
+        c_inst=$'\e[1;32m' c_unin=$'\e[1;31m' c_upgr=$'\e[1;33m' c_exit=$'\e[2m'
     fi
     local installed=0 iver="" default_choice=1 choice=""
     if [[ -f "$UNIT" || -x "$BIN" ]]; then
@@ -1828,17 +1840,18 @@ run_menu() { # sets UNINSTALL/PURGE_SSL/UPGRADE/DOMAIN; rc 1 = default quick ins
         default_choice=3
     fi
     printf -v rb '─%.0s' {1..64}
+    local hdr="  QUANTUM PANEL INSTALLER  ${SCRIPT_VERSION}"
     printf '%s┌%s┐%s\n' "$c_box" "$rb" "$c_off"
-    printf '%s│  QUANTUM PANEL INSTALLER%*s│%s\n' "$c_box" 39 '' "$c_off"
+    printf '%s│%s%*s│%s\n' "$c_box" "$hdr" $(( 64 - ${#hdr} )) '' "$c_off"
     printf '%s└%s┘%s\n' "$c_box" "$rb" "$c_off"
     while :; do
         if [[ $installed -eq 1 ]]; then
             printf '%s  already installed: %s%s\n' "$c_hi" "${iver:-version unknown}" "$c_off"
         fi
-        printf "  %s1%s) Install panel\n" "$c_hi" "$c_off"
-        printf "  %s2%s) Uninstall\n" "$c_hi" "$c_off"
-        printf "  %s3%s) Upgrade (existing install)\n" "$c_hi" "$c_off"
-        printf "  %s0%s) Exit\n" "$c_hi" "$c_off"
+        printf "  %s[1]%s %sInstall panel%s\n" "$c_inst" "$c_off" "$c_inst" "$c_off"
+        printf "  %s[2]%s %sUninstall%s\n" "$c_unin" "$c_off" "$c_unin" "$c_off"
+        printf "  %s[3]%s %sUpgrade (existing install)%s\n" "$c_upgr" "$c_off" "$c_upgr" "$c_off"
+        printf "  %s[0]%s %sExit%s\n" "$c_exit" "$c_off" "$c_exit" "$c_off"
         if ! menu_read "  choose [default ${default_choice}]: "; then
             if [[ ${QUANTUM_FORCE_MENU:-0} == 1 ]]; then
                 info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
@@ -1903,7 +1916,7 @@ if [[ $CHECK_ONLY -eq 1 ]]; then
     need_systemd
     check_install
 fi
-info "installing quantum-panel (arch $(arch_tag), version ${VERSION})${DOMAIN:+ — domain mode: $DOMAIN}"
+info "installing quantum-panel (arch $(arch_tag), version ${VERSION}; installer ${SCRIPT_VERSION})${DOMAIN:+ — domain mode: $DOMAIN}"
 install_binary
 management_cli_step
 # Binary + checksum verified (fetch_binary dies on mismatch BEFORE this

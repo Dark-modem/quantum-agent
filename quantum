@@ -33,10 +33,14 @@ info()  { printf '[ quantum ] %s\n' "$*"; }
 warn()  { printf '[ quantum ] WARN: %s\n' "$*" >&2; }
 
 # --- TTY-only presentation -------------------------------------------------
+# Every menu button gets its OWN color (human order 2026-11-30): status=cyan,
+# update=green, restart=yellow, logs=magenta, rerun=blue, uninstall=red, exit=dim.
 if [[ -t 1 ]]; then
     C_HI=$'\e[1;32m' C_BOX=$'\e[1;96m' C_DIM=$'\e[2m' C_OFF=$'\e[0m'
+    C_ST=$'\e[1;36m' C_UP=$'\e[1;32m' C_RE=$'\e[1;33m' C_LG=$'\e[1;35m' C_RR=$'\e[1;34m' C_UN=$'\e[1;31m'
 else
     C_HI="" C_BOX="" C_DIM="" C_OFF=""
+    C_ST="" C_UP="" C_RE="" C_LG="" C_RR="" C_UN=""
 fi
 
 menu_read() { # prompt → MENU_REPLY; rc 1 = no line (non-TTY / EOF)
@@ -61,7 +65,8 @@ print_banner() {
     printf '\e[2J\e[3J\e[H'
     printf '%s  ┌──────────────────────────────────────────────┐%s\n' "$C_BOX" "$C_OFF"
     printf '%s  │   QUANTUM  —  MANAGEMENT CONSOLE             │%s\n' "$C_BOX" "$C_OFF"
-    printf '%s  └──────────────────────────────────────────────┘%s\n\n' "$C_BOX" "$C_OFF"
+    printf '%s  └──────────────────────────────────────────────┘%s\n' "$C_BOX" "$C_OFF"
+    printf '%s  console %s%s\n\n' "$C_DIM" "$QUANTUM_VERSION" "$C_OFF"
 }
 
 not_installed() {
@@ -149,13 +154,13 @@ main_menu() {
     while :; do
         print_banner
         printf '%s  %s%s%s\n' "$C_BOX" "$rb" "$C_BOX" "$C_OFF"
-        printf "  %s1%s) Status (service, version, URLs, certificate)\n" "$C_HI" "$C_OFF"
-        printf "  %s2%s) Update — check GitHub and self-update\n" "$C_HI" "$C_OFF"
-        printf "  %s3%s) Restart the panel service\n" "$C_HI" "$C_OFF"
-        printf "  %s4%s) Live logs (journalctl -f, Ctrl+C to stop)\n" "$C_HI" "$C_OFF"
-        printf "  %s5%s) Re-run the installer menu (domain mode, etc.)\n" "$C_HI" "$C_OFF"
-        printf "  %s6%s) Uninstall\n" "$C_HI" "$C_OFF"
-        printf "  %s0%s) Exit\n" "$C_HI" "$C_OFF"
+        printf "  %s[1]%s %sStatus (service, version, URLs, certificate)%s\n" "$C_ST" "$C_OFF" "$C_ST" "$C_OFF"
+        printf "  %s[2]%s %sUpdate — check GitHub and self-update%s\n" "$C_UP" "$C_OFF" "$C_UP" "$C_OFF"
+        printf "  %s[3]%s %sRestart the panel service%s\n" "$C_RE" "$C_OFF" "$C_RE" "$C_OFF"
+        printf "  %s[4]%s %sLive logs (journalctl -f, Ctrl+C to stop)%s\n" "$C_LG" "$C_OFF" "$C_LG" "$C_OFF"
+        printf "  %s[5]%s %sRe-run the installer menu (domain mode, etc.)%s\n" "$C_RR" "$C_OFF" "$C_RR" "$C_OFF"
+        printf "  %s[6]%s %sUninstall%s\n" "$C_UN" "$C_OFF" "$C_UN" "$C_OFF"
+        printf "  %s[0]%s %sExit%s\n" "$C_DIM" "$C_OFF" "$C_DIM" "$C_OFF"
         printf '%s  %s%s%s\n' "$C_BOX" "$rb" "$C_BOX" "$C_OFF"
         if ! menu_read "  choose: "; then
             info "no TTY — use: quantum status | update | version"
