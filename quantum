@@ -12,7 +12,7 @@ set -uo pipefail
 export LC_ALL=C
 
 SCRIPT_NAME="quantum"
-QUANTUM_VERSION="v1.0.0-alpha.20"
+QUANTUM_VERSION="v1.0.0-alpha.21"
 REPO="Dark-modem/quantum-panel"
 INSTALL_SH_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
 # test overrides only (production defaults unchanged)
