@@ -94,6 +94,14 @@ stored="$QUANTUM_PANEL_DIR/install-panel.sh"
 cp -- "$MOCK_INSTALLER" "$stored"
 check_console 'bare console delegates once to a readable stored installer' 0 '' "$stored_call" 0 detached
 MOCK_EXIT=7 check_console 'explicit menu propagates stored installer exit, without fallback' 7 '' "$stored_call" 0 detached menu
+cat > "$stored" <<'OLD'
+#!/usr/bin/env bash
+SCRIPT_VERSION="v1.6.2"
+exit 0
+OLD
+chmod +x "$stored"
+check_console 'old v1.6 stored menu is refused, never opened' 1 'old separate menu' '' 0 detached menu
+cp -- "$MOCK_INSTALLER" "$stored"
 chmod +x "$stored"
 FORCE_MENU=0 QUANTUM_NO_SELF_UPDATE=0 check_console 'detached console with stored installer prints CLI help without fetching' 0 'no TTY' '' 0 detached
 check_console 'explicit status with opt-out does not refresh the console or stored installer' 0 'Service: active' '' 0 detached status

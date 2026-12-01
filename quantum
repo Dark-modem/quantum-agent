@@ -12,7 +12,7 @@ set -uo pipefail
 export LC_ALL=C
 
 SCRIPT_NAME="quantum"
-QUANTUM_VERSION="v1.0.0-alpha.22"
+QUANTUM_VERSION="v1.0.0-alpha.23"
 REPO="Dark-modem/quantum-panel"
 INSTALL_SH_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
 NGINX_SITE="${QUANTUM_NGINX_SITE:-/etc/nginx/sites-available/quantum-panel.conf}"
@@ -81,10 +81,33 @@ fetch() { # url dest
     else return 1; fi
 }
 
-release_tag() { # newest tag on GitHub INCLUDING pre-releases
-    local j
-    j="$(trun 8 curl -fsSL "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null)" || return 1
-    printf '%s' "$(printf '%s' "$j" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
+release_tag() { # newest tag INCLUDING pre-releases; API -> releases feed -> raw
+    local out
+    if have curl; then
+        out="$(trun 8 curl -fsSL --connect-timeout 8 --retry 0 "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+        # api.github.com is filtered in some networks; the releases feed is
+        # on github.com and carries prereleases in newest-first order.
+        out="$(trun 10 curl -fsSL --connect-timeout 8 --retry 0 "https://github.com/${REPO}/releases.atom" 2>/dev/null \
+            | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p' | head -n1 || true)"
+        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+        # Last resort: the version file on raw, reachable where the API is not.
+        out="$(trun 8 curl -fsSL --connect-timeout 8 --retry 0 "https://raw.githubusercontent.com/${REPO}/main/latest-release.txt" 2>/dev/null \
+            | head -n1 | tr -d ' \r' || true)"
+        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+    elif have wget; then
+        out="$(trun 8 wget -qO- "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+        out="$(trun 10 wget -qO- "https://github.com/${REPO}/releases.atom" 2>/dev/null \
+            | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p' | head -n1 || true)"
+        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+        out="$(trun 8 wget -qO- "https://raw.githubusercontent.com/${REPO}/main/latest-release.txt" 2>/dev/null \
+            | head -n1 | tr -d ' \r' || true)"
+        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+    fi
+    return 1
 }
 
 latest_tag() { # newest tag, cached in a file for 5 minutes
@@ -452,6 +475,18 @@ do_login() {
 
 open_installer_menu() (
     if [[ -f "$STORED_INSTALLER" && -r "$STORED_INSTALLER" ]]; then
+        # The menu lives ONLY in install-panel.sh v1.7.0+. v1.6.x had its
+        # own separate menu (Upgrade, no login/admin): never open that again.
+        local sv="" old=0
+        sv="$(sed -n 's/^SCRIPT_VERSION="\(.*\)"/\1/p' "$STORED_INSTALLER" 2>/dev/null | head -n1)"
+        case "$sv" in
+            v0.*|v1.[0-6]|v1.[0-6].*) old=1 ;;
+        esac
+        if [[ $old -eq 1 ]]; then
+            warn "stored installer $sv is the old separate menu — not opening it"
+            warn "run the installer once to refresh $STORED_INSTALLER (menu v1.7.0)"
+            return 1
+        fi
         QUANTUM_INSTALLER_SOURCE=stored exec bash "$STORED_INSTALLER" --menu
     elif [[ -e "$STORED_INSTALLER" || -L "$STORED_INSTALLER" || ( -d "$PANEL_DIR" && ! -x "$PANEL_DIR" ) ]]; then
         warn "cannot open the stored installer ($STORED_INSTALLER)"
