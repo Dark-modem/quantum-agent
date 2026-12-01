@@ -12,7 +12,7 @@ set -uo pipefail
 export LC_ALL=C
 
 SCRIPT_NAME="quantum"
-QUANTUM_VERSION="v1.0.0-alpha.23"
+QUANTUM_VERSION="v1.0.0-alpha.24"
 REPO="Dark-modem/quantum-panel"
 INSTALL_SH_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
 NGINX_SITE="${QUANTUM_NGINX_SITE:-/etc/nginx/sites-available/quantum-panel.conf}"
@@ -81,33 +81,36 @@ fetch() { # url dest
     else return 1; fi
 }
 
-release_tag() { # newest tag INCLUDING pre-releases; API -> releases feed -> raw
+release_tag() { # newest tag INCLUDING pre-releases; feed -> raw -> API
     local out
     if have curl; then
-        out="$(trun 8 curl -fsSL --connect-timeout 8 --retry 0 "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
-            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
-        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-        # api.github.com is filtered in some networks; the releases feed is
-        # on github.com and carries prereleases in newest-first order.
+        # The feed/raw first: a filtered network can cache api.github.com and
+        # return an older tag (seen: alpha.22 while alpha.23 was current).
         out="$(trun 10 curl -fsSL --connect-timeout 8 --retry 0 "https://github.com/${REPO}/releases.atom" 2>/dev/null \
             | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p' | head -n1 || true)"
         if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-        # Last resort: the version file on raw, reachable where the API is not.
         out="$(trun 8 curl -fsSL --connect-timeout 8 --retry 0 "https://raw.githubusercontent.com/${REPO}/main/latest-release.txt" 2>/dev/null \
             | head -n1 | tr -d ' \r' || true)"
         if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-    elif have wget; then
-        out="$(trun 8 wget -qO- "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
+        out="$(trun 8 curl -fsSL --connect-timeout 8 --retry 0 "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
             | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
         if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+    elif have wget; then
         out="$(trun 10 wget -qO- "https://github.com/${REPO}/releases.atom" 2>/dev/null \
             | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p' | head -n1 || true)"
         if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
         out="$(trun 8 wget -qO- "https://raw.githubusercontent.com/${REPO}/main/latest-release.txt" 2>/dev/null \
             | head -n1 | tr -d ' \r' || true)"
         if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+        out="$(trun 8 wget -qO- "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
+            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
+        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
     fi
     return 1
+}
+
+ver_gt() { # $1 strictly newer than $2
+    [[ "$1" != "$2" ]] && [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" ]]
 }
 
 latest_tag() { # newest tag, cached in a file for 5 minutes
@@ -134,11 +137,16 @@ refresh_stored_installer() {
     if [[ $EUID -ne 0 && ${QUANTUM_SELF_UPDATE_FORCE:-0} != 1 ]]; then return 0; fi
     [[ -d "$PANEL_DIR" && -x "$STORED_INSTALLER" ]] || return 0
     have curl || have wget || return 0
-    local latest stamp tmp sums want got
+    local latest stamp tmp sums want got prev=""
     latest="$(latest_tag)" || return 0
     [[ "$latest" =~ ^v[0-9] ]] || return 0
     stamp="${QUANTUM_STAMP:-/var/lib/quantum-panel/.console-check}.installer"
-    if [[ -r "$stamp" ]] && [[ "$(trun 5 head -1 "$stamp" 2>/dev/null || true)" == "$latest" ]]; then
+    if [[ -r "$stamp" ]]; then prev="$(trun 5 head -1 "$stamp" 2>/dev/null || true)"; fi
+    if [[ -n "$prev" && "$prev" == "$latest" ]]; then
+        return 0
+    fi
+    # A cached/older tag must not replace a newer stored installer.
+    if [[ -n "$prev" ]] && ! ver_gt "$latest" "$prev"; then
         return 0
     fi
     tmp="$(mktemp "${PANEL_DIR}/.installer-update.XXXXXX" 2>/dev/null)" || return 0
@@ -192,7 +200,8 @@ self_update_console() { # "$@" = the original args, replayed after the swap
     [[ -d "$dir" && -w "$dir" ]] || return 0
     latest="$(latest_tag)" || return 0
     [[ "$latest" =~ ^v[0-9] ]] || return 0
-    if [[ "$latest" == "$QUANTUM_VERSION" ]]; then
+    if [[ "$latest" == "$QUANTUM_VERSION" ]] || ! ver_gt "$latest" "$QUANTUM_VERSION"; then
+        # Never downgrade: a cached/older tag must not replace a newer console.
         mkdir -p "$(dirname "$stamp")" 2>/dev/null || true
         printf '%s %s\n' "$QUANTUM_VERSION" "$(date +%s)" > "$stamp" 2>/dev/null || true
         return 0

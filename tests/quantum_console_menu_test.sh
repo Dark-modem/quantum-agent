@@ -10,7 +10,7 @@ work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/bin" "$work/panel" "$work/stage"
 cp -- "$repo/quantum" "$work/console"
-for tool in bash env timeout mktemp rm cp readlink dirname date sed grep awk head; do
+for tool in bash env timeout mktemp rm cp readlink dirname date sed grep awk head sort; do
     ln -s "$(type -P "$tool")" "$work/bin/$tool"
 done
 setsid_bin="$(type -P setsid)"
