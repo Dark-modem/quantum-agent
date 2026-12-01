@@ -144,17 +144,11 @@ else
     bad "base-path normalization (item 7)"
 fi
 
-echo "== 9. panel TLS cert has IP SANs + key owned by the service user (items 2/8) =="
-MSYS_NO_PATHCONV=1 docker exec "$CT" bash /work/tests/p7/tls.sh >/dev/null 2>&1 || true
-if docker exec "$CT" bash -c 'openssl x509 -in /etc/quantum-panel/tls/server.crt -noout -text | grep -q "IP Address"'; then
-    ok "panel TLS cert carries IP SANs (item 8)"
+echo "== 9. self-signed TLS is gone; the installer is nginx-only =="
+if docker exec "$CT" bash -c 'cd /work && ! grep -q "tls_selfsigned_step" install-panel.sh && grep -q "nginx-only: a domain is required" install-panel.sh'; then
+    ok "no self-signed step; a domain-less install is refused before any change"
 else
-    bad "panel TLS cert missing IP SANs"
-fi
-if docker exec "$CT" bash -c '[ "$(stat -c %U /etc/quantum-panel/tls/server.key)" = "quantum-panel" ]'; then
-    ok "TLS key owned by the service user (item 2)"
-else
-    bad "TLS key ownership wrong"
+    bad "self-signed step survived or the domain gate is missing"
 fi
 
 echo "== 10. panel.json chowned to the service user (item 3) =="
@@ -189,45 +183,19 @@ run_panel() { # args... → installer output; caller captures rc
         "cd /work && bash install-panel.sh --binary $FAKE_IN --checksum $FAKE_SUM $* 2>&1"
 }
 
-echo "== 12. phase59: NO --domain → classic behavior + additive hardening =="
+echo "== 12. nginx-only: a domain-less install is refused before any change =="
 MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh success >/dev/null 2>&1
 out="$(run_panel --password testpw1234)" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && echo "$out" | grep -q "VERIFY: OK"; then
-    ok "no-domain install exits 0 (VERIFY OK)"
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "nginx-only: a domain is required"; then
+    ok "domain-less install refused with the nginx-only message"
 else
-    bad "no-domain install (rc=$rc): $(echo "$out" | tail -5)"
-fi
-if docker exec "$CT2" python3 -c '
-import json
-cfg = json.load(open("/etc/quantum-panel/panel.json"))
-assert "bind_host" not in cfg, "bind_host must NOT be set without --domain"
-assert cfg.get("tls_port") == 7443' 2>/dev/null; then
-    ok "panel.json untouched: no bind_host, tls_port 7443"
-else
-    bad "panel.json changed in no-domain mode"
+    bad "domain-less install (rc=$rc): $(echo "$out" | tail -5)"
 fi
 if docker exec "$CT2" bash -c \
-   '[ ! -e /etc/nginx/sites-available/quantum-panel.conf ] && [ ! -e /etc/systemd/system/quantum-panel.service.d/trusted-proxy.conf ]'; then
-    ok "no vhost, no trusted-proxy drop-in in no-domain mode"
+   '[ ! -e /etc/quantum-panel ] && [ ! -e /usr/local/bin/quantum-panel ] && [ ! -e /etc/systemd/system/quantum-panel.service ] && [ ! -e /etc/nginx/sites-available/quantum-panel.conf ]'; then
+    ok "nothing created: refused before the binary, unit and nginx"
 else
-    bad "domain artifacts leaked into no-domain mode"
-fi
-if docker exec "$CT2" bash -c \
-   '[ -f /etc/sysctl.d/99-quantum-panel.conf ] && [ -f /etc/systemd/system/quantum-tuner.service ] && [ -f /usr/local/bin/quantum-panel-tuner.sh ] && grep -q "LimitNOFILE=2097152" /etc/systemd/system/quantum-panel.service && grep -q "TasksMax=infinity" /etc/systemd/system/quantum-panel.service'; then
-    ok "additive hardening present (sysctl drop-in, tuner, unit fd limits)"
-else
-    bad "hardening artifacts missing"
-fi
-out="$(run_panel --password testpw1234)" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ]; then
-    ok "no-domain re-run idempotent"
-else
-    bad "no-domain re-run (rc=$rc): $(echo "$out" | tail -5)"
-fi
-if echo "$out" | grep -q "Manual hardening recommendations"; then
-    ok "manual SSH-hardening block printed (nothing auto-changed in sshd)"
-else
-    bad "manual hardening block missing"
+    bad "domain-less install changed the host"
 fi
 
 echo "== 13. phase59: --domain + certbot SUCCESS (stock default site present → catchall skipped) =="
@@ -250,7 +218,10 @@ if docker exec "$CT2" bash -c '
     grep -q "proxy_send_timeout 3600s" "$V" &&
     grep -q "X-Forwarded-Proto" "$V" &&
     grep -q "Upgrade \$http_upgrade" "$V" &&
-    grep -q "ssl_protocols       TLSv1.2 TLSv1.3" "$V" &&
+    grep -q "Connection \$connection_upgrade" "$V" &&
+    grep -q "TLSv1.2 TLSv1.3" "$V" &&
+    grep -q "Strict-Transport-Security" "$V" &&
+    grep -q "ssl_stapling on" "$V" &&
     grep -q "server_tokens off" "$V" &&
     grep -q "gzip_comp_level 5" "$V" &&
     grep -q "return 301 https://" "$V" &&
@@ -258,6 +229,17 @@ if docker exec "$CT2" bash -c '
     ok "vhost complete: proxy_pass, ACME location, 443+redirect, hardening directives, symlink"
 else
     bad "vhost content/symlink wrong"
+fi
+if docker exec "$CT2" bash -c 'grep -q "map \$http_upgrade \$connection_upgrade" /etc/nginx/conf.d/quantum-panel-map.conf'; then
+    ok "websocket map written to the http context (conf.d)"
+else
+    bad "connection_upgrade map missing"
+fi
+if docker exec "$CT2" bash -c \
+   '[ -f /etc/sysctl.d/99-quantum-panel.conf ] && [ -f /etc/systemd/system/quantum-tuner.service ] && [ -f /usr/local/bin/quantum-panel-tuner.sh ] && grep -q "LimitNOFILE=2097152" /etc/systemd/system/quantum-panel.service && grep -q "TasksMax=infinity" /etc/systemd/system/quantum-panel.service'; then
+    ok "additive hardening present (sysctl drop-in, tuner, unit fd limits)"
+else
+    bad "hardening artifacts missing"
 fi
 if docker exec "$CT2" bash -c '[ ! -e /etc/nginx/sites-enabled/quantum-panel-catchall.conf ]'; then
     ok "catchall SKIPPED (stock default site already declares default_server)"
@@ -291,44 +273,39 @@ else
     bad "live :443 proxy got code=$code443"
 fi
 
-echo "== 14. phase59: --domain + certbot FAILURE → fail soft in IP mode =="
+echo "== 14. --domain + certbot FAILURE → closed on loopback, phase-1 vhost kept =="
 MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh fail >/dev/null 2>&1
 out="$(run_panel --password testpw1234 --domain panel.test.example)" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ]; then
-    ok "failed issuance exits 0 (fail soft — nginx serves, panel in IP mode)"
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "Mock certbot: simulated ACME failure" \
+   && echo "$out" | grep -q "no certificate issued"; then
+    ok "failed issuance is fatal and prints the exact certbot error"
 else
-    bad "failed issuance exited $rc (must stay soft)"
-fi
-if echo "$out" | grep -q "Mock certbot: simulated ACME failure" && echo "$out" | grep -q "IP mode"; then
-    ok "exact certbot error printed + IP-mode hint"
-else
-    bad "exact error / IP-mode hint missing"
+    bad "failed issuance (rc=$rc): $(echo "$out" | tail -5)"
 fi
 if docker exec "$CT2" python3 -c '
 import json
 cfg = json.load(open("/etc/quantum-panel/panel.json"))
-assert "bind_host" not in cfg, cfg
-assert cfg.get("tls_port") == 7443' 2>/dev/null \
+assert cfg.get("bind_host") == "127.0.0.1", cfg' 2>/dev/null \
    && docker exec "$CT2" bash -c \
    'V=/etc/nginx/sites-available/quantum-panel.conf; grep -q "/.well-known/acme-challenge/" "$V" && ! grep -q "listen 443" "$V" && ! grep -q "return 301" "$V" && nginx -t >/dev/null 2>&1'; then
-    ok "phase-1 vhost only (no dead 443 block, no redirect); bind_host NOT set; nginx -t passes"
+    ok "panel stays on loopback (not exposed); phase-1 vhost answers ACME; nginx -t passes"
 else
-    bad "fail-soft state wrong (443 block leaked / bind_host set / nginx broken)"
+    bad "closed-state wrong (bind_host missing / 443 leaked / nginx broken)"
 fi
 
-echo "== 15. phase59: --domain + certbot ABSENT (apt stub fails) → fail soft =="
+echo "== 15. --domain + certbot ABSENT (apt stub fails) → fatal, panel closed =="
 MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh absent >/dev/null 2>&1
 MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c 'mkdir -p /tmp/apt-stub && printf "#!/bin/bash\nexit 100\n" > /tmp/apt-stub/apt-get && chmod 755 /tmp/apt-stub/apt-get' >/dev/null 2>&1
 out="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c \
     "cd /work && PATH=/tmp/apt-stub:\$PATH bash install-panel.sh --binary $FAKE_IN --checksum $FAKE_SUM --domain panel.test.example --password testpw1234 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && echo "$out" | grep -q "certbot unavailable"; then
-    ok "absent certbot fails soft with a clear warning"
+if [ "$rc" -ne 0 ] && echo "$out" | grep -q "certbot is required"; then
+    ok "absent certbot is fatal with a clear message"
 else
     bad "absent-certbot path (rc=$rc): $(echo "$out" | tail -5)"
 fi
 if docker exec "$CT2" bash -c \
-   '! grep -q "bind_host" /etc/quantum-panel/panel.json && V=/etc/nginx/sites-available/quantum-panel.conf; grep -q "/.well-known/acme-challenge/" "$V" && ! grep -q "listen 443" "$V"' 2>/dev/null; then
-    ok "absent certbot: IP mode kept, phase-1 vhost only"
+   'grep -q "\"bind_host\": \"127.0.0.1\"" /etc/quantum-panel/panel.json && V=/etc/nginx/sites-available/quantum-panel.conf; grep -q "/.well-known/acme-challenge/" "$V" && ! grep -q "listen 443" "$V"' 2>/dev/null; then
+    ok "absent certbot: loopback bind kept, phase-1 vhost only"
 else
     bad "absent-certbot state wrong"
 fi
@@ -371,6 +348,7 @@ if docker exec "$CT2" bash -c '
              /usr/local/bin/quantum-panel-tuner.sh \
              /etc/fail2ban/jail.d/quantum-sshd.local \
              /etc/letsencrypt/renewal-hooks/deploy/quantum-panel-reload.sh \
+             /etc/nginx/conf.d/quantum-panel-map.conf \
              /etc/systemd/system/quantum-panel.service \
              /usr/local/bin/quantum-panel \
              /usr/local/bin/quantum \
@@ -420,7 +398,7 @@ echo "== 18. menu: non-TTY flag-less → quick-install default (menu skipped) ==
 out="$(docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh' 2>&1)" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "no TTY — running quick install" \
    && echo "$out" | grep -q "run as root" && ! echo "$out" | grep -qF "Quantum Tunnel System"; then
-    ok "flag-less non-TTY: menu skipped, quick-install default, flow reaches need_root"
+    ok "flag-less non-TTY: menu skipped, quick install reaches the root gate"
 else
     bad "non-TTY default (rc=$rc): $(echo "$out" | tail -3)"
 fi
@@ -493,7 +471,8 @@ fi
 echo "== 25. quantum console: installed + stored installer + version =="
 # CT2 was fully uninstalled in 17/17b — reinstall so the console + the stored
 # installer copy exist again (this is exactly the state a fresh install leaves)
-run_panel --password testpw1234 >/dev/null 2>&1 || true
+MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh success >/dev/null 2>&1
+run_panel --password testpw1234 --domain panel.test.example >/dev/null 2>&1 || true
 out="$(docker exec "$CT2" bash -c '/usr/local/bin/quantum version 2>&1; test -x /etc/quantum-panel/install-panel.sh && echo STORED-OK' 2>&1)" && rc=0 || rc=$?
 if [ "$rc" -eq 0 ] && echo "$out" | grep -q "^quantum v" && echo "$out" | grep -q "STORED-OK"; then
     ok "quantum console installed (+ stored installer for offline uninstall/rerun)"

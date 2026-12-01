@@ -97,8 +97,9 @@ MOCK_EXIT=7 check_console 'explicit menu propagates stored installer exit, witho
 chmod +x "$stored"
 FORCE_MENU=0 QUANTUM_NO_SELF_UPDATE=0 check_console 'detached console with stored installer prints CLI help without fetching' 0 'no TTY' '' 0 detached
 check_console 'explicit status with opt-out does not refresh the console or stored installer' 0 'Service: active' '' 0 detached status
-check_console 'upgrade is an explicit alias for update' 1 'run as root: sudo quantum update' '' 0 detached upgrade
-check_console 'CLI help lists the menu and upgrade commands' 0 'update, upgrade' '' 0 detached --help
+check_console 'the removed upgrade command is an unknown command' 2 'unknown command' '' 0 detached upgrade
+check_console 'CLI help lists update and login, not upgrade' 0 'update            Install the newest release in place (root)' '' 0 detached --help
+check_console 'CLI help no longer advertises an upgrade alias' 0 'account-password  Replace the admin password' '' 0 detached --help
 FORCE_MENU=0 check_console 'terminal stdin permits menu' 0 '' "$stored_call" 0 stdin-tty
 FORCE_MENU=0 check_console 'openable controlling tty permits menu with detached stdin' 0 '' "$stored_call" 0 dev-tty
 

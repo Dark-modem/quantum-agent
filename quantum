@@ -12,9 +12,10 @@ set -uo pipefail
 export LC_ALL=C
 
 SCRIPT_NAME="quantum"
-QUANTUM_VERSION="v1.0.0-alpha.21"
+QUANTUM_VERSION="v1.0.0-alpha.22"
 REPO="Dark-modem/quantum-panel"
 INSTALL_SH_URL="https://raw.githubusercontent.com/${REPO}/main/install.sh"
+NGINX_SITE="${QUANTUM_NGINX_SITE:-/etc/nginx/sites-available/quantum-panel.conf}"
 # test overrides only (production defaults unchanged)
 PANEL_DIR="${QUANTUM_PANEL_DIR:-/etc/quantum-panel}"
 BIN="${QUANTUM_PANEL_BIN:-/usr/local/bin/quantum-panel}"
@@ -31,7 +32,8 @@ usage() {
     printf '%s\n' 'Usage: quantum [command]' \
         '  menu              Open the installer menu (default; requires a terminal)' \
         '  status            Show panel service, version, URLs and certificate' \
-        '  update, upgrade   Upgrade the panel to the newest release (root)' \
+        '  update            Install the newest release in place (root)' \
+        '  login             Show the admin username, password file and login URL' \
         '  account           Show or change the admin login (aliases: user, passwd)' \
         '  account-show      Show the configured admin username' \
         '  account-username  Change the admin username (root, terminal)' \
@@ -197,6 +199,15 @@ self_update_console() { # "$@" = the original args, replayed after the swap
     return 0
 }
 
+panel_domain() { # the FQDN in OUR nginx vhost (nginx-only installs)
+    local d=""
+    if [[ -f "$NGINX_SITE" ]]; then
+        d="$(trun 10 awk '/^[[:space:]]*server_name/{gsub(/;/,"",$2); print $2; exit}' "$NGINX_SITE" 2>/dev/null || true)"
+    fi
+    [[ "$d" == "_" ]] && d=""
+    printf '%s' "$d"
+}
+
 panel_base() {
     if have python3 && [[ -f "${PANEL_DIR}/panel.json" ]]; then
         GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get("base_path","") or "")' 2>/dev/null || true
@@ -204,18 +215,18 @@ panel_base() {
 }
 
 login_url() {
+    # nginx-only: the domain URL is the ONE that works. The stored file is a
+    # fallback for an install that predates nginx (never the primary).
+    local dom="" base="" bp=""
+    dom="$(panel_domain)"
+    base="$(panel_base)"
+    [[ -n "$base" ]] && bp="/${base#/}"
+    if [[ -n "$dom" ]]; then
+        printf 'https://%s%s/\n' "$dom" "$bp"
+        return 0
+    fi
     if [[ -s "$LOGIN_URL_FILE" ]]; then
         trun 5 head -1 "$LOGIN_URL_FILE" 2>/dev/null || true
-    else
-        local base tls
-        base="$(panel_base)"
-        tls="$(GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.environ["GRE_PANEL_DIR"]+"/panel.json")).get("tls_port",7443))' 2>/dev/null || echo 7443)"
-        if [[ -n "$base" ]]; then
-            # a copyable URL: the real host address, not the <host> literal
-            local ip=""
-            ip="$(trun 5 hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i !~ /^127\./) {print $i; exit}}' || true)"
-            printf 'https://%s:%s/%s/\n' "${ip:-<host>}" "$tls" "$base"
-        fi
     fi
 }
 
@@ -229,11 +240,13 @@ do_status() {
     [[ -n "$url" ]] && printf '%sLogin:%s   %s\n' "$C_HI" "$C_OFF" "$url"
     base="$(panel_base)"
     [[ -n "$base" ]] && printf '%sUI path:%s /%s (the panel base path — a per-install security feature)\n' "$C_HI" "$C_OFF" "$base"
-    if [[ -f "/etc/letsencrypt/live" ]] && ls /etc/letsencrypt/live/*/cert.pem >/dev/null 2>&1; then
-        cert="$(trun 10 openssl x509 -enddate -noout -in "$(ls /etc/letsencrypt/live/*/cert.pem 2>/dev/null | head -1)" 2>/dev/null | cut -d= -f2 || true)"
-        [[ -n "$cert" ]] && printf '%sCert:%s    ACME certificate — expires %s\n' "$C_HI" "$C_OFF" "$cert"
+    local dom=""
+    dom="$(panel_domain)"
+    if [[ -n "$dom" && -s "/etc/letsencrypt/live/$dom/cert.pem" ]]; then
+        cert="$(trun 10 openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$dom/cert.pem" 2>/dev/null | cut -d= -f2 || true)"
+        printf "%sCert:%s    Let's Encrypt (%s) - expires %s\n" "$C_HI" "$C_OFF" "$dom" "${cert:-unknown}"
     else
-        printf '%sCert:%s    self-signed (IP mode) — run the installer menu → 1 for a real ACME certificate\n' "$C_HI" "$C_OFF"
+        printf '%sCert:%s    none — the panel is nginx-only; run: quantum menu → 1\n' "$C_HI" "$C_OFF"
     fi
 }
 
@@ -298,6 +311,9 @@ sys.exit(not (version["name"] == "quantum-panel" and version[sys.argv[1]] is Tru
 
 account_finish_change() { # credential name, panel CLI exit status
     local kind="$1" rc="$2"
+    # the 0600 initial-password file would otherwise keep showing the OLD
+    # password in `quantum login` / the installer menu
+    [[ "$kind" == password ]] && rm -f "${PANEL_DIR}/initial-admin-password" 2>/dev/null || true
     case "$rc" in
         0) ;;
         3) warn "$kind saved, but session revocation was not confirmed" ;;
@@ -391,46 +407,48 @@ do_account() {
 }
 
 do_update() (
-    # Root-only: the one-liner installs a systemd unit and writes /usr/local/bin.
+    # Root-only: reinstalls the newest release in place. nginx-only installs
+    # have no separate "upgrade" mode any more — the install action keeps
+    # panel.json/credentials and replaces the binary (human order 2026-12-01).
     if [[ $EUID -ne 0 ]]; then
         warn "run as root: sudo quantum update"
         return 1
     fi
-    local latest own pv tmp rc=0
-    local version_pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-    info "checking GitHub for a newer release…"
-    latest="$(latest_tag)" || latest=""
-    if [[ ! "$latest" =~ $version_pattern ]]; then
-        warn "could not resolve the newest release (network?) — nothing was changed"
+    local dom="" rc=0
+    dom="$(panel_domain)"
+    if [[ -z "$dom" ]]; then
+        warn "no domain found in the nginx vhost — run: quantum menu → 1"
         return 1
     fi
-    own="$QUANTUM_VERSION"
-    pv="$(panel_version | awk '{print $2}')"
-    # Compare the PANEL too, not only this console: a half-finished install can
-    # leave a new console on top of an old binary, and "already up to date"
-    # must not lie about that (2026-11-30 field report).
-    if [[ "$latest" == "$own" && ( -z "$pv" || "$pv" == "$latest" ) ]]; then
-        info "already up to date (console $own, panel ${pv:-unknown}) — nothing to do"
-        return 0
-    fi
-    info "updating to $latest (panel ${pv:-unknown}, console $own) — the official one-liner runs"
-    if ! tmp="$(mktemp -t quantum-installer.XXXXXX)"; then
-        warn "update FAILED: could not stage the installer — nothing was changed"
+    [[ -f "$STORED_INSTALLER" ]] || {
+        warn "the stored installer is missing — run the official one-liner once, then retry"
         return 1
-    fi
-    trap 'rm -f -- "$tmp"' EXIT
-    # Don't let bash execute a prefix of an installer whose download failed.
-    if ! fetch "$INSTALL_SH_URL" "$tmp" || [[ ! -s "$tmp" ]]; then
-        warn "update download FAILED or returned an empty file — installer was not run"
-        return 1
-    fi
-    trun 900 bash "$tmp" --upgrade --version "$latest" || rc=$?
+    }
+    info "updating the panel for $dom (config and credentials are kept)…"
+    trun 900 bash "$STORED_INSTALLER" --domain "$dom" --yes || rc=$?
     if [[ $rc -ne 0 ]]; then
-        warn "update FAILED (exit $rc) — see the output above; nothing was forced"
+        warn "update FAILED (exit $rc) — see the output above; re-run is safe"
         return 1
     fi
     info "update finished — re-check with: quantum status"
 )
+
+do_login() {
+    [[ -x "$BIN" ]] || not_installed
+    local user="" pw="" url=""
+    if [[ -f "${PANEL_DIR}/panel.json" ]] && have python3; then
+        user="$(trun 10 python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("username",""))' "${PANEL_DIR}/panel.json" </dev/null 2>/dev/null || true)"
+    fi
+    url="$(login_url)"
+    [[ -r "${PANEL_DIR}/initial-admin-password" ]] && pw="$(trun 5 head -1 "${PANEL_DIR}/initial-admin-password" 2>/dev/null || true)"
+    printf '%sUsername:%s %s\n' "$C_HI" "$C_OFF" "${user:-unknown}"
+    if [[ -n "$pw" ]]; then
+        printf '%sPassword:%s %s\n' "$C_HI" "$C_OFF" "$pw"
+    else
+        printf '%sPassword:%s not stored in clear text — set a new one: quantum account-password\n' "$C_HI" "$C_OFF"
+    fi
+    [[ -n "$url" ]] && printf '%sLogin:%s    %s\n' "$C_HI" "$C_OFF" "$url"
+}
 
 open_installer_menu() (
     if [[ -f "$STORED_INSTALLER" && -r "$STORED_INSTALLER" ]]; then
@@ -475,13 +493,14 @@ case "${1:-}" in
     account-username) do_account_username; exit $? ;;
     account-password) do_account_password; exit $? ;;
     account|user|passwd) do_account; exit $? ;;
-    update|upgrade) ;;
+    login) do_login; exit $? ;;
+    update) ;;
     *) warn "unknown command '${1}'"; usage >&2; exit 2 ;;
 esac
 # Menu and upgrades keep their existing refresh path; re-exec replays "$@".
 self_update_console "$@"
 refresh_stored_installer
 case "${1:-}" in
-    update|upgrade) [[ -x "$BIN" ]] || not_installed; do_update ;;
+    update) [[ -x "$BIN" ]] || not_installed; do_update ;;
     menu|"") open_installer_menu ;;
 esac

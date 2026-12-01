@@ -38,7 +38,8 @@ rm -f /var/log/quantum-panel-install.log
 rm -f /etc/nginx/sites-enabled/quantum-panel.conf \
       /etc/nginx/sites-enabled/quantum-panel-catchall.conf \
       /etc/nginx/sites-available/quantum-panel.conf \
-      /etc/nginx/sites-available/quantum-panel-catchall.conf
+      /etc/nginx/sites-available/quantum-panel-catchall.conf \
+      /etc/nginx/conf.d/quantum-panel-map.conf
 rm -rf /etc/systemd/system/quantum-panel.service.d
 rm -f /etc/sysctl.d/99-quantum-panel.conf /etc/sysctl.d/99-quantum-panel-swap.conf
 rm -f /etc/modules-load.d/quantum-panel.conf
@@ -106,6 +107,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
     -keyout "/etc/letsencrypt/live/\$DOM/privkey.pem" \
     -out  "/etc/letsencrypt/live/\$DOM/fullchain.pem" \
     -subj "/CN=\$DOM" 2>/dev/null
+# real certbot writes chain.pem; the hardened vhost pins it (ssl_trusted_certificate)
+cp "/etc/letsencrypt/live/\$DOM/fullchain.pem" "/etc/letsencrypt/live/\$DOM/chain.pem"
 printf 'renewalparams:\n  authenticator = webroot\n  webroot_path = /var/www/acme\n' \
     > "/etc/letsencrypt/renewal/\$DOM.conf"
 echo "Mock certbot: certificate issued for \$DOM"

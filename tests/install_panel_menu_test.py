@@ -37,12 +37,14 @@ class PanelMenuTest(unittest.TestCase):
 BIN="$FIXTURE_ROOT/panel"
 UNIT="$FIXTURE_ROOT/panel.service"
 CONSOLE_BIN="$FIXTURE_ROOT/quantum"
+PANEL_DIR="$FIXTURE_ROOT/panel-dir"
+NGINX_ENABLED="$FIXTURE_ROOT/nginx-enabled"
 SCRIPT_VERSION="v9.1.0-demo"
 VERSION="${FIXTURE_TARGET:-v9.1.0-demo}"
 BINARY="${FIXTURE_BINARY:-$FIXTURE_ROOT/verified-panel}"
 DOMAIN=""
-UNINSTALL=0 UPGRADE=0 PURGE_SSL=0
-CHECK_ONLY=0 VERIFY_ONLY=0
+UNINSTALL=0 PURGE_SSL=0
+CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT=7443
 ORIG_ARGC=${FIXTURE_ARGC:-1}
 MENU_REQUESTED=${FIXTURE_MENU:-1}
 info() { printf '%s\n' "$*"; }
@@ -63,7 +65,7 @@ timeout() {
     /bin/bash "$5" "$6"
 }
 quantum_fx() { :; }
-menu_domain_prompt() { DOMAIN=panel.example.test; }
+quantum_wipe() { :; }
 print_panel_status() {
     if [[ -x "$BIN" ]]; then
         printf '  panel    installed · v9.0.0-demo · service active\n'
@@ -71,10 +73,20 @@ print_panel_status() {
         printf '  panel    not installed\n'
     fi
 }
-''' + section(text, "print_banner() {", "quantum_fx() {")
+''' + section(text, "print_banner() {", "quantum_wipe() {")
           + section(text, "menu_read() {", "menu_domain_prompt() {")
-          + section(text, "run_menu() {", "# Persistent install log")
-          + r'''printf 'INSTALL_ACTION uninstall=%s ssl=%s upgrade=%s domain=%s\n' "$UNINSTALL" "$PURGE_SSL" "$UPGRADE" "$DOMAIN"
+          + section(text, "panel_config_value() {", "# Menu gate:")
+          + r'''# Overrides for host-only actions (defined after the extracted code).
+show_login_details() { printf 'FIXTURE_LOGIN user=demo\n'; menu_read '  [Enter] back: ' || true; }
+menu_domain_prompt() { DOMAIN=panel.example.test; }
+# Same gate as production: --menu always opens the menu; a flag-less run
+# opens it only when the test drives it (QUANTUM_FORCE_MENU).
+if [[ ${MENU_REQUESTED} -eq 1 ]]; then
+    run_menu
+elif [[ ${ORIG_ARGC} -eq 0 && ${QUANTUM_FORCE_MENU:-0} == 1 ]]; then
+    run_menu
+fi
+printf 'INSTALL_ACTION uninstall=%s ssl=%s domain=%s\n' "$UNINSTALL" "$PURGE_SSL" "$DOMAIN"
 ''', encoding="utf-8")
         self.cmd = [BASH, str(fixture)]
 
@@ -129,7 +141,10 @@ print_panel_status() {
                 rc, output = self.run_tty("0\n", cols=width)
                 self.assertEqual(rc, 0, output)
                 self.assertEqual(output.count("Quantum Tunnel System"), 1, output)
-                self.assertIn("████" if width >= 70 else "[Q]  QUANTUM PANEL", output)
+                if width >= 70:
+                    self.assertIn("/ __ \\", output)
+                else:
+                    self.assertIn("Q U A N T U M", output)
                 self.assertEqual(output.count("choose [default 3]"), 1, output)
                 self.assertIn("v9.0.0-demo", output)
                 self.assertRegex(output, r"installer +v9\.1\.0-demo")
@@ -169,6 +184,7 @@ trun() {
                                        FIXTURE_TARGET="latest", FIXTURE_BINARY="")
         self.assertEqual(rc, 0, output)
         self.assertIn("stored copy", output)
+        self.assertIn("[1] installs the newest release", output)
         self.assertNotRegex(output, r"target +latest")
 
     def test_explicit_menu_without_input_never_installs(self):
@@ -181,50 +197,76 @@ trun() {
     def test_flagless_headless_retains_quick_install(self):
         rc, output = self.run_headless(FIXTURE_ARGC="0", FIXTURE_MENU="0")
         self.assertEqual(rc, 0, output)
-        self.assertIn("INSTALL_ACTION uninstall=0 ssl=0 upgrade=0", output)
+        self.assertIn("INSTALL_ACTION uninstall=0 ssl=0 domain=", output)
         self.assertNotIn("choose [default", output)
+
+    def test_menu_is_complete_and_upgrade_is_gone(self):
+        self.installed()
+        rc, output = self.run_headless("0\n", QUANTUM_FORCE_MENU="1")
+        self.assertEqual(rc, 0, output)
+        for label in ("[1] Install panel\n", "[2] Uninstall", "[3] Status",
+                      "[4] Login details (username / password / URL)",
+                      "[5] Admin account", "[6] Restart panel service",
+                      "[7] Live logs (Ctrl+C to stop)", "[0] Exit"):
+            self.assertIn(label, output)
+        self.assertNotIn("Install panel (", output)
+        self.assertNotIn("Upgrade", output)
 
     def test_existing_install_actions_and_ssl_default(self):
         self.installed()
-        for keys, expected in (("3\n", "uninstall=0 ssl=0 upgrade=1"),
-                               ("2\n\n", "uninstall=1 ssl=0 upgrade=0"),
-                               ("2\ny\n", "uninstall=1 ssl=1 upgrade=0")):
+        for keys, expected in (("2\n\n", "uninstall=1 ssl=0 domain="),
+                               ("2\ny\n", "uninstall=1 ssl=1 domain=")):
             with self.subTest(action=expected):
                 rc, output = self.run_headless(keys, QUANTUM_FORCE_MENU="1")
                 self.assertEqual(rc, 0, output)
                 self.assertIn("INSTALL_ACTION " + expected, output)
 
+    def test_login_details_button(self):
+        self.installed()
+        # 4 = login details, Enter = back, 0 = exit
+        rc, output = self.run_headless("4\n\n0\n", QUANTUM_FORCE_MENU="1")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("FIXTURE_LOGIN user=demo", output)
+        self.assertIn("[Enter] back:", output)
+
+    def test_admin_submenu_dispatches_the_three_actions(self):
+        self.installed()
+        for key, action in (("1", "account-show"), ("2", "account-username"), ("3", "account-password")):
+            with self.subTest(action=action):
+                rc, output = self.run_headless(f"5\n{key}\n0\n0\n", QUANTUM_FORCE_MENU="1")
+                self.assertEqual(rc, 0, output)
+                self.assertIn("ADMIN ACCOUNT", output)
+                self.assertEqual(output.count(f"FIXTURE_CONSOLE {action} refresh=1"), 1, output)
+                self.assertNotIn("FIXTURE_CONSOLE account refresh=1", output)
+                self.assertEqual(output.count("Quantum Tunnel System"), 2, output)
+                self.assertNotIn("INSTALL_ACTION", output)
+
     def test_management_actions_do_not_open_another_menu(self):
         self.installed()
-        rc, output = self.run_headless("5\n6\n7\n8\n9\n0\n", QUANTUM_FORCE_MENU="1")
+        rc, output = self.run_headless("6\n7\n0\n", QUANTUM_FORCE_MENU="1")
         self.assertEqual(rc, 0, output)
         self.assertIn("FIXTURE_COMMAND 30 systemctl restart quantum-panel", output)
         self.assertIn("FIXTURE_COMMAND 900 journalctl -u quantum-panel -f --no-pager", output)
-        for button, title, action in ((7, "Show admin username", "account-show"),
-                                      (8, "Change admin username", "account-username"),
-                                      (9, "Set new admin password", "account-password")):
-            self.assertIn(f"[{button}] {title}", output)
-            self.assertEqual(output.count(f"FIXTURE_CONSOLE {action} refresh=1"), 1, output)
-        self.assertNotIn("FIXTURE_CONSOLE account refresh=1", output)
-        self.assertEqual(output.count("Quantum Tunnel System"), 1, output)
         self.assertNotIn("INSTALL_ACTION", output)
 
     def test_console_failure_returns_to_same_menu_without_fallthrough(self):
         self.installed()
-        for result, notice in (("2", "upgrade the panel"), ("3", "action did not complete"), ("124", "timed out")):
+        for result, notice in (("2", "reinstall with [1]"), ("3", "action did not complete"), ("124", "timed out")):
             with self.subTest(result=result):
-                rc, output = self.run_headless("9\n0\n", QUANTUM_FORCE_MENU="1", FIXTURE_CONSOLE_RESULT=result)
+                rc, output = self.run_headless("5\n3\n0\n0\n", QUANTUM_FORCE_MENU="1", FIXTURE_CONSOLE_RESULT=result)
                 self.assertEqual(rc, 0, output)
                 self.assertIn(notice, output)
                 self.assertIn("menu: exit", output)
                 self.assertNotIn("FIXTURE_CONSOLE account refresh=1", output)
                 self.assertNotIn("INSTALL_ACTION", output)
 
-    def test_account_buttons_hidden_without_an_installed_panel(self):
-        rc, output = self.run_headless("7\n8\n9\n0\n", QUANTUM_FORCE_MENU="1")
+    def test_buttons_hidden_without_an_installed_panel(self):
+        rc, output = self.run_headless("4\n5\n6\n7\n0\n", QUANTUM_FORCE_MENU="1")
         self.assertEqual(rc, 0, output)
-        for label in ("[7] Show", "[8] Change", "[9] Set", "FIXTURE_CONSOLE", "INSTALL_ACTION"):
+        for label in ("[4] Login", "[5] Admin", "[6] Restart", "[7] Live", "FIXTURE_CONSOLE",
+                      "FIXTURE_LOGIN", "INSTALL_ACTION"):
             self.assertNotIn(label, output)
+        self.assertIn("menu: panel is not installed", output)
 
 
 if __name__ == "__main__":
