@@ -109,7 +109,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.0"
+SCRIPT_VERSION="v1.7.1"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -336,6 +336,12 @@ BANNER
         printf '%s  Q U A N T U M%s\n' "$c1" "$c0"
     fi
     printf '%s  Quantum Tunnel System - panel console%s\n\n' "$c2" "$c0"
+}
+
+menu_heading() { # $1 = section title; keeps the table apart from the facts
+    local c="" off=""
+    if [[ -t 1 ]]; then c=$'\e[2m'; off=$'\e[0m'; fi
+    printf '  %s── %s ──────────────────────────────%s\n' "$c" "$1" "$off"
 }
 
 # Full-screen curtain of coloured squares that rises out of the way — the
@@ -2038,7 +2044,7 @@ cert_days_left() { # pem -> whole days left (negative = expired); empty = unread
     printf '%s' $(( (end_ts - $(date +%s)) / 86400 ))
 }
 
-print_panel_status() { # the lines directly under the menu box
+print_panel_status() { # the panel table, in its own section
     local c_lbl="" c_ok="" c_warn="" c_bad="" c_off=""
     if [[ -t 1 ]]; then
         c_lbl=$'\e[2m' c_ok=$'\e[1;32m' c_warn=$'\e[1;33m' c_bad=$'\e[1;31m' c_off=$'\e[0m'
@@ -2088,7 +2094,8 @@ print_panel_status() { # the lines directly under the menu box
         verdict="${c_warn}not installed${c_off}"
         detail="no Quantum panel on this host"
     fi
-    printf '  %spanel%s    %s · %s\n' "$c_lbl" "$c_off" "$verdict" "$detail"
+    menu_heading "PANEL"
+    printf '  %s%-10s%s %s · %s\n' "$c_lbl" "panel" "$c_off" "$verdict" "$detail"
     # nginx-only: the domain URL is the ONE that works. The legacy
     # initial-login-url file is only a fallback (a pre-nginx install).
     local dom="" lbase="" bp=""
@@ -2098,12 +2105,12 @@ print_panel_status() { # the lines directly under the menu box
     fi
     [[ -n "$lbase" ]] && bp="/${lbase#/}"
     if [[ -n "$dom" ]]; then
-        printf '  %slogin%s    https://%s%s/\n' "$c_lbl" "$c_off" "$dom" "$bp"
+        printf '  %s%-10s%s https://%s%s/\n' "$c_lbl" "login" "$c_off" "$dom" "$bp"
     elif [[ -r "${PANEL_DIR}/initial-login-url" ]]; then
         line="$(trun 5 head -1 "${PANEL_DIR}/initial-login-url" 2>/dev/null || true)"
-        if [[ -n "$line" ]]; then printf '  %slogin%s    %s\n' "$c_lbl" "$c_off" "$line"; fi
+        if [[ -n "$line" ]]; then printf '  %s%-10s%s %s\n' "$c_lbl" "login" "$c_off" "$line"; fi
     else
-        printf '  %slogin%s    not assigned yet — finish the nginx install with [1]\n' "$c_lbl" "$c_off"
+        printf '  %s%-10s%s not assigned yet — finish the nginx install with [1]\n' "$c_lbl" "login" "$c_off"
     fi
     # nginx-only: a Let's Encrypt certificate is the ONLY certificate this
     # installer creates or reports (self-signed TLS was removed).
@@ -2119,13 +2126,13 @@ print_panel_status() { # the lines directly under the menu box
     else
         ssl_line="not issued — the panel stays closed until nginx has a certificate"
     fi
-    printf '  %sssl%s      %s\n' "$c_lbl" "$c_off" "$ssl_line"
+    printf '  %s%-10s%s %s\n' "$c_lbl" "ssl" "$c_off" "$ssl_line"
     if [[ ! -e "$NGINX_ENABLED" ]]; then
-        printf '  %snginx%s    MISSING — the panel is unreachable by design; choose [1]\n' "$c_lbl" "$c_off"
+        printf '  %s%-10s%s MISSING — the panel is unreachable by design; choose [1]\n' "$c_lbl" "nginx" "$c_off"
     elif [[ -n "$dom" ]]; then
-        printf '  %snginx%s    configured · %s\n' "$c_lbl" "$c_off" "$dom"
+        printf '  %s%-10s%s configured · %s\n' "$c_lbl" "nginx" "$c_off" "$dom"
     else
-        printf '  %snginx%s    configured (no domain in the vhost)\n' "$c_lbl" "$c_off"
+        printf '  %s%-10s%s configured (no domain in the vhost)\n' "$c_lbl" "nginx" "$c_off"
     fi
     printf '\n'
 }
@@ -2195,15 +2202,19 @@ run_admin_menu() {
 
 menu_draw_main() { # $1 = source label
     print_banner
-    printf '  installer  %s (%s)\n' "$SCRIPT_VERSION" "$1"
+    menu_heading "INSTALLER"
+    printf '  %-10s %s (%s)\n' "installer" "$SCRIPT_VERSION" "$1"
     if [[ -n "$VERSION" && "$VERSION" != latest ]]; then
         local target_note=""
         [[ "$1" == "release bundle" ]] || target_note=" (requested)"
-        printf '  target     %s%s\n' "$VERSION" "$target_note"
+        printf '  %-10s %s%s\n' "target" "$VERSION" "$target_note"
     elif [[ "$1" == "stored copy" ]]; then
-        printf '  target     not checked; [1] installs the newest release\n'
+        printf '  %-10s not checked; [1] installs the newest release\n' "target"
     fi
+    printf '\n'
     print_panel_status
+    menu_heading "ACTIONS"
+    printf '\n'
 }
 
 run_menu() { # sets UNINSTALL/PURGE_SSL/DOMAIN; every exit or EOF stops the script
@@ -2245,7 +2256,7 @@ run_menu() { # sets UNINSTALL/PURGE_SSL/DOMAIN; every exit or EOF stops the scri
                # Let's Encrypt certificates unless the operator explicitly opts in.
                if menu_confirm "  delete the SSL certificate too (Let's Encrypt)? [y/N]: "; then PURGE_SSL=1; fi
                info "menu: uninstall selected (full removal; SSL $([[ $PURGE_SSL -eq 1 ]] && echo DELETED || echo KEPT))"; return 0 ;;
-            3) print_panel_status ;;
+            3) print_panel_status; menu_heading "ACTIONS"; printf '\n' ;;
             4) if [[ $installed -eq 1 ]]; then show_login_details
                else warn "menu: panel is not installed"; fi ;;
             5) if [[ $installed -eq 1 ]]; then
