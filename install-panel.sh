@@ -109,7 +109,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.3"
+SCRIPT_VERSION="v1.7.4"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -250,13 +250,19 @@ apt_install() { # pkg... — bounded, best-effort; rc 0 = installed/present
     # real apt lines are printed on failure so the operator sees WHY.
     local -a opts=(-o DPkg::Lock::Timeout=120 -o Acquire::ForceIPv4=true
                    -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15
-                   -o Acquire::Retries=1 -o Dpkg::Use-Pty=0)
+                   -o Acquire::Retries=1 -o Dpkg::Use-Pty=0
+                   -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+    # certbot on a fresh Ubuntu can pull dh-python/python3 and then trip
+    # needrestart, which blocks on a question even under `apt-get -y`. That
+    # was the field hang right after "apt: certbot": no output, no error,
+    # just a waiting apt. Force the noninteractive frontends and answers.
+    local -a envs=(DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_LISTCHANGES_FRONTEND=none)
     vlog "apt: refreshing the package index"
-    trun 180 apt-get "${opts[@]}" update -qq >/dev/null 2>&1 \
+    trun 180 env "${envs[@]}" apt-get "${opts[@]}" update -qq >/dev/null 2>&1 \
         || warn "apt-get update failed or timed out — continuing with the existing index"
-    info "apt: $*"
+    info "apt: $* (noninteractive; this can take a few minutes on a slow mirror)"
     local out rc
-    out="$(trun 300 apt-get "${opts[@]}" install -y "$@" 2>&1)" && rc=0 || rc=$?
+    out="$(trun 300 env "${envs[@]}" apt-get "${opts[@]}" install -y "$@" 2>&1)" && rc=0 || rc=$?
     if [[ $rc -ne 0 ]]; then
         while IFS= read -r l; do warn "apt: $l"; done <<< "$(printf '%s\n' "$out" | tail -n 8)"
         case $rc in
