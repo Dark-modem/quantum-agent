@@ -7,8 +7,9 @@ case "${1:-}" in
     password)
         d="${GRE_PANEL_DIR:-/etc/quantum-panel}"
         mkdir -p "$d"
-        printf '{"pass_hash":"fake-hash","username":"admin","port":7777,"tls_port":7443}\n' > "$d/panel.json"
-        echo "Password: ${2:-}"
+        # Stable synthetic base path, like the real binary's first-run config.
+        printf '{"pass_hash":"fake-hash","username":"admin","port":7777,"tls_port":7443,"base_path":"qtest-ui"}\n' > "$d/panel.json"
+        echo 'Password: fake-test-credential'
         exit 0;;
     version)
         echo "quantum-panel fake v0 (test stand-in)"

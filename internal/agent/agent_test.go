@@ -281,6 +281,14 @@ func TestAgentHubApply(t *testing.T) {
 func TestAgentHubApplyDriftRebuild(t *testing.T) {
 	agentLab(t)
 	port1, port2, userPort := freeMeshPort(t), freeMeshPort(t), freeMeshPort(t)
+	// Bind-and-close probes can return the same port. Keep the two mesh ports
+	// distinct from each other and from the forwarded port in both revisions.
+	for port2 == port1 {
+		port2 = freeMeshPort(t)
+	}
+	for userPort == port1 || userPort == port2 {
+		userPort = freeMeshPort(t)
+	}
 	if ack := agentApplyDesired(nil, agentHubDesired("10", port1, []int{userPort})); !ack.OK {
 		t.Fatalf("first apply: %+v", ack)
 	}

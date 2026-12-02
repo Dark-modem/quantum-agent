@@ -109,7 +109,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.4"
+SCRIPT_VERSION="v1.7.8"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -127,6 +127,7 @@ NGINX_MAP="/etc/nginx/conf.d/quantum-panel-map.conf"
 CATCHALL_SITE="/etc/nginx/sites-available/quantum-panel-catchall.conf"
 CATCHALL_ENABLED="/etc/nginx/sites-enabled/quantum-panel-catchall.conf"
 ACME_WEBROOT="/var/www/acme"
+LE_DIR="/etc/letsencrypt"
 TRUSTED_PROXY_DROPIN="/etc/systemd/system/quantum-panel.service.d/trusted-proxy.conf"
 RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/quantum-panel-reload.sh"
 # --- host hardening (additive files, all quantum-tagged names) ---
@@ -156,7 +157,40 @@ step()  { # step "<short label>" — one counted line with the percent
     printf '[quantum] [%d/%d %d%%] %s\n' "$STEP_DONE" "$STEP_TOTAL" "$pct" "$*"
 }
 have()  { command -v "$1" >/dev/null 2>&1; }
-trun()  { timeout --kill-after=5 "$1" "${@:2}"; }
+trun()  { timeout --kill-after=5 "$1" "${@:2}" 9>&-; }
+
+# A suspended package manager cannot progress. Report the blocker before
+# starting another apt command, but never signal another user's process.
+proc_state() { # pid → one-char state (R/S/D/T/Z/...) from /proc/<pid>/stat
+    local s
+    s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 1
+    s="${s##*) }"              # drop "pid (comm) "; comm may contain spaces
+    printf '%s' "${s%% *}"
+}
+procs_holding() { # path... — pids that have one of these files open
+    local f want p x
+    for f in /proc/[0-9]*/fd/*; do
+        want="$(readlink "$f" 2>/dev/null)" || continue
+        [[ -n "$want" ]] || continue
+        p=""
+        for x in "$@"; do [[ "$want" == "$x" ]] && { p="${f#/proc/}"; break; }; done
+        [[ -n "$p" ]] || continue
+        printf '%s\n' "${p%%/*}"
+    done 2>/dev/null | sort -u
+}
+dpkg_lock_preflight() {
+    local p st holders
+    holders="$(procs_holding /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock \
+                             /var/cache/apt/archives/lock)"
+    while IFS= read -r p; do
+        [[ -n "$p" ]] || continue
+        st="$(proc_state "$p" 2>/dev/null)" || continue
+        case "$st" in
+            T|t) warn "dpkg: suspended package manager (pid $p) has a lock file open — finish that operation before retrying"; return 1 ;;
+        esac
+    done <<< "$holders"
+    return 0
+}
 
 # /tmp is often a small tmpfs that is already full on this host; the panel
 # binary needs ~22 MB. Never let a full /tmp turn the binary step into a
@@ -193,16 +227,31 @@ on_exit() {
 trap on_interrupt INT TERM HUP
 trap on_exit EXIT
 acquire_lock() {
-    # One installer at a time. The lock dies with this process (fd closed),
-    # so an interrupted run never blocks the retry.
+    # Keep one inode: deleting it while a process still holds the flock lets a
+    # second installer run. trun closes fd 9 for long-lived child commands.
     [[ $EUID -eq 0 ]] || return 0
     have flock || return 0
-    # Redirect stderr ONLY while opening the lock. `exec ... 2>/dev/null`
-    # without a command makes the stderr redirection permanent, hiding every
-    # later installer error (notably a failing binary step).
-    if ! { exec 9>/run/quantum-panel-install.lock; } 2>/dev/null; then return 0; fi
-    flock -n 9 || die "another Quantum installer is running (lock: /run/quantum-panel-install.lock) — nothing was changed"
-    return 0
+    local lock_file="/run/quantum-panel-install.lock"
+    local lock_pid_file="/run/quantum-panel-install.pid"
+    local holder="" f p
+    # Scope the open error redirection, never the rest of the installer.
+    if ! { exec 9>"$lock_file"; } 2>/dev/null; then die 'cannot open the Quantum installer lock'; fi
+    if flock -n 9; then
+        printf '%s\n' "$BASHPID" > "$lock_pid_file" 2>/dev/null || true
+        return 0
+    fi
+    exec 9>&-
+    if [[ -r "$lock_pid_file" ]]; then
+        holder="$(tr -dc '0-9' < "$lock_pid_file" 2>/dev/null || true)"
+        if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then holder=""; fi
+    fi
+    if [[ -z "$holder" ]]; then
+        holder="$(for f in /proc/[0-9]*/fd/*; do
+                      [[ "$(readlink "$f" 2>/dev/null)" == "$lock_file" ]] || continue
+                      p="${f#/proc/}"; printf '%s ' "${p%%/*}"
+                  done 2>/dev/null || true)"
+    fi
+    die "another Quantum installer is running or still holds the lock${holder:+ (pid ${holder% })} — wait for it to finish; nothing was changed"
 }
 
 need_root()  { [[ $EUID -eq 0 ]] || die "run as root: sudo bash $SCRIPT_NAME ..."; }
@@ -257,16 +306,20 @@ apt_install() { # pkg... — bounded, best-effort; rc 0 = installed/present
     # was the field hang right after "apt: certbot": no output, no error,
     # just a waiting apt. Force the noninteractive frontends and answers.
     local -a envs=(DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_LISTCHANGES_FRONTEND=none)
+    dpkg_lock_preflight || return 1
     vlog "apt: refreshing the package index"
-    trun 180 env "${envs[@]}" apt-get "${opts[@]}" update -qq >/dev/null 2>&1 \
+    # Keep package scripts off the controlling terminal so they cannot stop
+    # on SIGTTIN and leave the package manager locked.
+    trun 180 env "${envs[@]}" apt-get "${opts[@]}" update -qq </dev/null >/dev/null 2>&1 \
         || warn "apt-get update failed or timed out — continuing with the existing index"
     info "apt: $* (noninteractive; this can take a few minutes on a slow mirror)"
     local out rc
-    out="$(trun 300 env "${envs[@]}" apt-get "${opts[@]}" install -y "$@" 2>&1)" && rc=0 || rc=$?
+    out="$(trun 300 env "${envs[@]}" apt-get "${opts[@]}" install -y "$@" </dev/null 2>&1)" && rc=0 || rc=$?
     if [[ $rc -ne 0 ]]; then
         while IFS= read -r l; do warn "apt: $l"; done <<< "$(printf '%s\n' "$out" | tail -n 8)"
         case $rc in
             124|137) warn "apt was killed by the 300s bound — mirror unreachable or a dpkg lock is held (check: sudo lsof /var/lib/dpkg/lock-frontend)" ;;
+            100) warn "apt could not take the dpkg lock — another apt/dpkg is running; the holder is named above (stop it, then re-run)" ;;
         esac
         return 1
     fi
@@ -330,6 +383,63 @@ panel_domain_normalize() { # $1 → stdout (normalized); rc 1 = not a plain FQDN
     [[ ${#d} -le 253 ]] || return 1
     printf '%s' "$d"
     return 0
+}
+
+# Query both families explicitly. AI_ADDRCONFIG (used by getent ahosts) can
+# hide a stale AAAA record on a server without a configured IPv6 address.
+panel_dns_lookup() { # domain -> one address per line
+    trun 10 python3 -I - "$1" 2>/dev/null <<'PY'
+import socket
+import sys
+
+absent = (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
+for family in (socket.AF_INET, socket.AF_INET6):
+    try:
+        records = socket.getaddrinfo(sys.argv[1] + ".", None, family, socket.SOCK_STREAM)
+    except socket.gaierror as err:
+        if err.errno in absent:
+            continue
+        raise
+    for address in sorted({record[4][0] for record in records}):
+        print(address)
+PY
+}
+
+panel_dns_check() { # domain -> success only if every A/AAAA points here
+    local domain="$1" records host_ips mismatch
+    if ! have python3; then
+        warn 'DNS: python3 is required for A/AAAA verification — install it and retry'
+        return 1
+    fi
+    if ! records="$(panel_dns_lookup "$domain")"; then
+        warn "DNS: lookup failed for $domain — check the resolver and try again"
+        return 1
+    fi
+    if [[ -z "$records" ]]; then
+        warn "DNS: $domain has no A or AAAA records — point it to this server first"
+        return 1
+    fi
+    if ! host_ips="$(trun 5 hostname -I 2>/dev/null)" || [[ -z "$host_ips" ]]; then
+        warn 'DNS: could not determine the addresses of this server'
+        return 1
+    fi
+    if ! mismatch="$(trun 5 python3 -I -c '
+from ipaddress import ip_address
+import sys
+
+local = {ip_address(ip) for ip in sys.argv[1].split()}
+other = {ip_address(ip).version for ip in sys.argv[2].split() if ip_address(ip) not in local}
+print(" and ".join("A" if family == 4 else "AAAA" for family in sorted(other)))
+' "$host_ips" "$records" 2>/dev/null)"; then
+        warn "DNS: could not compare the A/AAAA records for $domain"
+        return 1
+    fi
+    if [[ -n "$mismatch" ]]; then
+        warn "DNS: $domain has $mismatch records that do not match this server’s addresses"
+        warn 'DNS: fix stale records or use DNS-only mode; NAT or a proxy can prevent direct verification'
+        return 1
+    fi
+    vlog "DNS: all A/AAAA records for $domain match this server (public ingress not tested)"
 }
 
 # ---------------------------------------------------------------------------
@@ -471,7 +581,7 @@ VERSION="latest" BINARY="" CHECKSUM="" REPLACED_BINARY=0
 UNINSTALL=0 PURGE_SSL=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT="7443"
 DOMAIN="" EMAIL=""
 UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
-MENU_REQUESTED=0
+MENU_REQUESTED=0 MENU_SSL_DOMAIN=""
 PANEL_BASE=""   # the UI base path the PANEL actually assigned (panel.json)
 
 usage() { sed -n '3,102p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
@@ -685,7 +795,12 @@ ReadWritePaths=${PANEL_DIR} ${STATE_DIR}
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# AF_NETLINK is REQUIRED: the panel shells out to `ip`, which opens a netlink
+# socket. Without it every call dies with "Cannot open netlink socket: Address
+# family not supported by protocol" (field report 2026-12-02 — the panel log
+# was flooded with it and the network views were empty). Netlink here is
+# read-only link/address information, not a way out of the sandbox.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
@@ -1323,7 +1438,13 @@ CAT
 }
 
 domain_step() {
-    # ---------------- pre-flight: nothing has been changed yet ----------------
+    local have_cert=0
+    if panel_ssl_usable "$DOMAIN"; then
+        have_cert=1
+    elif [[ -e "$LE_DIR/live/$DOMAIN" || -e "$LE_DIR/renewal/$DOMAIN.conf" ]] && ! panel_owns_renewal "$DOMAIN"; then
+        die 'an existing, unusable certificate is not managed by Quantum — no certificate was overwritten'
+    fi
+    # ---------------- pre-flight: nothing in nginx has been changed yet ----------------
     if ! have nginx; then
         vlog "nginx missing — installing (apt-get)"
         apt_install nginx || true
@@ -1336,30 +1457,6 @@ domain_step() {
     fi
     if ! grep -qs 'include /etc/nginx/sites-enabled' /etc/nginx/nginx.conf; then
         warn "this nginx.conf does not include /etc/nginx/sites-enabled — the vhost below may never load (non-Debian layout?)"
-    fi
-
-    # DNS pre-flight: issuance needs the name to reach THIS host on port 80.
-    # A wildcard/NAT setup can legitimately differ, so a mismatch warns; a
-    # name that does not resolve at all is a hard stop before nginx changes.
-    if have getent; then
-        local resolved host_ips="" ip matched=0
-        resolved="$(trun 10 getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u || true)"
-        host_ips="$(trun 10 hostname -I 2>/dev/null || true)"
-        if [[ -z "$resolved" ]]; then
-            die "DNS: $DOMAIN does not resolve yet — Let's Encrypt (HTTP-01) cannot validate it.
-  Point an A record at this server, then re-run the same command. Nothing was changed."
-        fi
-        while IFS= read -r ip; do
-            [[ -n "$ip" ]] || continue
-            if printf ' %s ' "$host_ips" | grep -qF " $ip "; then matched=1; fi
-        done <<< "$resolved"
-        if [[ $matched -eq 0 ]]; then
-            warn "DNS: $DOMAIN resolves to $(printf '%s' "$resolved" | tr '\n' ' ')— not this host (${host_ips:-unknown}); issuance may fail behind NAT/proxy, continuing"
-        else
-            vlog "DNS: $DOMAIN resolves to this host"
-        fi
-    else
-        warn "getent unavailable — DNS pre-check skipped"
     fi
 
     # The vhost map ($connection_upgrade) lives in the http context. It is
@@ -1377,10 +1474,6 @@ NGXMAP
     # bug: the firewall step ran after the certificate step).
     fw_allow_tag "80/tcp" "quantum:installer:panel-http"
     fw_allow_tag "443/tcp" "quantum:installer:panel-https"
-
-    local cert_dir="/etc/letsencrypt/live/$DOMAIN"
-    local have_cert=0
-    if [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]]; then have_cert=1; fi
 
     # snapshot OUR OWN nginx files (never anyone else's) for the rollback path
     local snap; snap="$(mktemp -d -t quantum-nginx-snap.XXXXXX)" \
@@ -1475,7 +1568,7 @@ NGXMAP
     else
         info "certbot: requesting the certificate (up to 5 min)"
         local cb_out cb_rc
-        local -a cb_args=(certonly --webroot -w "$ACME_WEBROOT" -d "$DOMAIN"
+        local -a cb_args=(certonly --webroot -w "$ACME_WEBROOT" -d "$DOMAIN" --cert-name "$DOMAIN"
                           --non-interactive --agree-tos --keep-until-expiring --no-eff-email)
         if [[ -n "$EMAIL" ]]; then cb_args+=(-m "$EMAIL"); else cb_args+=(-m "admin@$DOMAIN"); fi
         cb_out="$(trun 300 certbot "${cb_args[@]}" 2>&1)" && cb_rc=0 || cb_rc=$?
@@ -1487,11 +1580,15 @@ NGXMAP
   The ACME answer is already served on port 80, so nothing is half-configured:
   fix DNS/port 80 for $DOMAIN and re-run the SAME command to finish."
         fi
+        if ! panel_ssl_usable "$DOMAIN"; then
+            rm -rf "$snap"
+            die 'certbot completed but did not leave a valid matching certificate; HTTPS was not enabled'
+        fi
         vlog "certificate issued for $DOMAIN"
     fi
 
     # renewal conf must keep the webroot authenticator (certbot writes it)
-    local renew_conf="/etc/letsencrypt/renewal/$DOMAIN.conf"
+    local renew_conf="$LE_DIR/renewal/$DOMAIN.conf"
     if [[ -f "$renew_conf" ]] && grep -q 'authenticator = webroot' "$renew_conf"; then
         vlog "renewal config keeps the webroot authenticator ($renew_conf)"
     else
@@ -1555,7 +1652,7 @@ fw_allow_tag() { # spec tag — ONE tagged allow; nothing else
     local status
     status="$(trun 15 ufw status 2>/dev/null || true)"
     if [[ "$status" == *"Status: inactive"* ]]; then
-        warn "ufw installed but inactive — the OS firewall is not filtering the panel port; nothing was added (this installer never enables ufw). If the panel is unreachable from your BROWSER, the blocker is at the PROVIDER level (e.g. Hetzner Console → your server → Firewalls): allow TCP ${spec%%/*} (and 80+443 in --domain mode)"
+        warn "ufw is inactive — no rule added for ${spec}; check inbound access separately (host and provider firewalls)"
         return 0
     fi
     if trun 15 ufw status 2>/dev/null | grep -q "${spec}"; then
@@ -1666,23 +1763,29 @@ verify() {
         warn "nginx 443 does not answer yet — check: systemctl status nginx; nginx -t"
         ok=0
     fi
-    # End-to-end through nginx (TLS + vhost + proxy) — the check that actually
-    # proves the panel is reachable, not just listening.
-    if [[ $ngx -eq 1 ]] && have curl; then
-        local code=""
-        code="$(trun 20 curl -sS -o /dev/null -w '%{http_code}' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" 2>/dev/null || true)"
-        case "$code" in
-            200|301|302|401|403) vlog "https://$DOMAIN/ answers through nginx (HTTP $code)" ;;
-            "") warn "https://$DOMAIN/ gave no answer through nginx" ; ok=0 ;;
-            *) warn "https://$DOMAIN/ answered HTTP $code through nginx" ;;
-        esac
+    # Verify the actual login route through the intended nginx vhost. The
+    # private path travels on stdin, not in curl's argv or diagnostics.
+    if [[ $ngx -eq 1 ]]; then
+        local code path="/"
+        read_panel_base
+        if [[ -n "$PANEL_BASE" ]]; then path="/${PANEL_BASE%/}/"; fi
+        if ! have curl; then
+            warn 'curl is required to verify the local HTTPS endpoint'; ok=0
+        elif [[ -z "$DOMAIN" || ! "$path" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            warn 'local HTTPS probe: missing domain or invalid panel login path'; ok=0
+        elif code="$(printf 'url = "https://%s%s"\n' "$DOMAIN" "$path" | \
+            trun 15 curl -q --noproxy '*' --proto '=https' --resolve "$DOMAIN:443:127.0.0.1" \
+                --connect-timeout 5 --max-time 10 --config - -sS -o /dev/null -w '%{http_code}' 2>/dev/null)"; then
+            if [[ "$code" == 200 ]]; then
+                vlog 'local HTTPS login route answered through nginx (HTTP 200)'
+            else
+                warn "local HTTPS login route returned HTTP ${code:-unknown} through nginx (expected 200)"; ok=0
+            fi
+        else
+            warn "local HTTPS login route failed the TLS/connection check (curl exit $?)"; ok=0
+        fi
     fi
-    [[ $ok -eq 1 ]] && info "VERIFY: OK" || { warn "VERIFY: problems above"; return 1; }
-
-    # Field feedback (alpha.1 real server): VERIFY OK alone does not prove the
-    # panel is reachable from OUTSIDE — prove the actual bind here and print
-    # the EXACT login URL(s), so an unreachable browser reads as the PROVIDER
-    # cloud firewall, not as "the installer is broken".
+    [[ $ok -eq 1 ]] && info 'VERIFY: OK (local HTTPS; public ingress not tested)' || { warn 'VERIFY: problems above'; return 1; }
     print_access_proof
     return 0
 }
@@ -1709,7 +1812,7 @@ print_access_proof() {
     [[ -n "$PANEL_BASE" ]] && bp="/${PANEL_BASE#/}"
     final_url="https://$DOMAIN${bp}/"
     info "login URL: ${final_url}"
-    info "unreachable from your BROWSER → the PROVIDER cloud firewall (Hetzner Console → your server → Firewalls) must allow TCP 80+443"
+    info 'Public reachability was not tested. If the browser cannot connect, check public A/AAAA, routing and inbound TCP 80/443 (host/provider firewall).'
     # The random UI base path is a panel security feature — surface it, and
     # park the final URL in a 0600 file next to the initial password so the
     # operator cannot lose it.
@@ -1811,21 +1914,16 @@ panel_prereq_step() {
 }
 
 panel_uninstall() {
-    info "uninstalling quantum-panel — FULL removal (Let's Encrypt SSL: $([[ $PURGE_SSL -eq 1 ]] && echo DELETE || echo KEEP))"
-    # Which domain's Let's Encrypt certificate is ours? Read it from OUR
-    # vhost BEFORE the files are removed (fallback: a renewal conf using our
-    # ACME webroot). Never guess across foreign certificates.
-    local le_domain="" rc
-    if [[ -f "$NGINX_SITE" ]]; then
-        le_domain="$(awk '/^[[:space:]]*server_name/{gsub(/;/,"",$2); print $2; exit}' "$NGINX_SITE" 2>/dev/null || true)"
+    local le_domain
+    le_domain="$(panel_owned_ssl_domain)"
+    if [[ -n "$MENU_SSL_DOMAIN" && "$le_domain" != "$MENU_SSL_DOMAIN" ]]; then
+        warn 'SSL lineage changed since the menu prompt — certificates will be left alone'
+        le_domain=""
     fi
     if [[ -z "$le_domain" ]]; then
-        for rc in /etc/letsencrypt/renewal/*.conf; do
-            [[ -f "$rc" ]] || continue
-            if grep -q "webroot_path = ${ACME_WEBROOT}" "$rc" 2>/dev/null; then
-                le_domain="$(basename "$rc" .conf)"; break
-            fi
-        done
+        info 'uninstalling quantum-panel — FULL removal (no owned TLS certificate found)'
+    else
+        info "uninstalling quantum-panel — FULL removal (Let's Encrypt SSL: $([[ $PURGE_SSL -eq 1 ]] && echo DELETE || echo KEEP))"
     fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now quantum-panel.service 2>/dev/null || true
@@ -1881,19 +1979,15 @@ panel_uninstall() {
     # unless the operator explicitly asked (--purge-ssl / menu answer y).
     # The account state under /etc/letsencrypt/accounts is never touched.
     if [[ $PURGE_SSL -eq 1 ]]; then
-        if [[ -n "$le_domain" ]]; then
-            if have certbot && trun 60 certbot delete --cert-name "$le_domain" --non-interactive >/dev/null 2>&1; then
-                info "SSL deleted: certbot removed the certificate for $le_domain"
-            else
-                rm -rf "/etc/letsencrypt/live/$le_domain" "/etc/letsencrypt/archive/$le_domain"
-                rm -f "/etc/letsencrypt/renewal/$le_domain.conf"
-                info "SSL deleted: live/archive/renewal for $le_domain removed (certbot path unavailable)"
-            fi
+        if [[ -z "$le_domain" ]]; then
+            warn 'SSL delete requested but no owned Quantum lineage found — certificates left alone'
+        elif have certbot && trun 60 certbot delete --cert-name "$le_domain" --non-interactive >/dev/null 2>&1; then
+            info "SSL deleted: certbot removed the certificate for $le_domain"
         else
-            warn "SSL delete requested but no Quantum domain found (vhost/renewal conf) — /etc/letsencrypt left alone"
+            warn "SSL was not deleted: certbot could not remove $le_domain; check certbot certificates"
         fi
-    else
-        info "SSL KEPT: Let's Encrypt certificates under /etc/letsencrypt remain (rate-limited issuance); delete later with: certbot delete --cert-name <domain>"
+    elif [[ -n "$le_domain" ]]; then
+        info "SSL KEPT: $le_domain (rate-limited issuance)"
     fi
     rm -f /var/log/quantum-panel-install.log 2>/dev/null || true
     info "uninstall complete — only Quantum's own files and rules were removed"
@@ -1975,6 +2069,58 @@ print_final_notes() {
     return 0
 }
 
+# Persistent log is private: the operator receives the login URL locally.
+start_install_log() {
+    local log=/var/log/quantum-panel-install.log
+    (umask 077; : > "$log") 2>/dev/null || return 0
+    exec > >(tee -a "$log") 2>&1
+    info "install log: $log"
+}
+
+run_install() {
+    need_root
+    if [[ $CHECK_ONLY -eq 1 ]]; then
+        start_install_log
+        acquire_lock
+        need_systemd
+        check_install
+    fi
+    # No nginx domain means no public door. Refuse before any install step.
+    if [[ -z "$DOMAIN" ]]; then
+        die "this installer is nginx-only: a domain is required.
+  Run: sudo bash $SCRIPT_NAME --domain panel.example.com
+  (the panel binds loopback and is reachable only through nginx + Let's Encrypt)"
+    fi
+    panel_dns_check "$DOMAIN" || die 'domain DNS verification failed — no install steps were started'
+    start_install_log
+    acquire_lock
+
+    STEP_TOTAL=12
+    info "quantum ${VERSION} · installer ${SCRIPT_VERSION} · domain ${DOMAIN}"
+    # Print each step before its work, so an apt or ACME delay is visible.
+    step "binary";                   install_binary
+    step "console + installer copy"; management_cli_step
+    # Require systemd only after the binary has been verified.
+    need_systemd
+    step "prerequisites";            panel_prereq_step
+    step "service user";             create_user
+    step "admin credential";         credential_step
+    step "loopback bind";            bind_step
+    step "systemd unit";             write_unit
+    step "hardening";                hardening_step
+    # Use the panel's configured port rather than assuming the default.
+    PORT="$(panel_json_port port "$PORT")"
+    TLS_PORT="$(panel_json_port tls_port "$TLS_PORT")"
+    step "nginx + certificate";      domain_step
+    if [[ $UNIT_CHANGED -eq 1 || $DROPIN_CHANGED -eq 1 || $BIND_CHANGED -eq 1 ]]; then
+        RESTART_PANEL=1
+    fi
+    step "firewall";                 firewall_step
+    step "service";                  start_service
+    step "verify";                   verify
+    print_final_notes
+}
+
 # ---------------------------------------------------------------------------
 # Interactive menu front-end — the HUMAN-facing flow. ANY argument skips it
 # (flags win: deterministic for automation); a flag-less run in a terminal
@@ -2038,34 +2184,27 @@ menu_account_action() { # installed command — run directly, then return to the
 }
 
 menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
-    local d ip host_ips
+    local d suggested prompt
+    suggested="$(panel_ssl_domain)"
+    if [[ -z "$suggested" ]] || ! panel_ssl_usable "$suggested"; then
+        suggested="$(panel_find_owned_ssl panel_ssl_usable)"
+    fi
+    if [[ -n "$suggested" ]]; then
+        info "retained TLS certificate: $suggested"
+        prompt="  domain [$suggested] (Enter = use it, 0 = back): "
+    else
+        prompt='  domain (FQDN, e.g. panel.example.com; empty or 0 = back): '
+    fi
     while :; do
-        menu_read "  domain (FQDN, e.g. panel.example.com; empty = back): " \
-            || die "menu: input ended (EOF) — aborting"
-        d="$MENU_REPLY"
-        if [[ -z "$d" ]]; then
-            info "menu: back"
+        menu_read "$prompt" || die 'menu: input ended (EOF) — aborting'
+        d="${MENU_REPLY:-$suggested}"
+        if [[ -z "$d" || "$d" == 0 ]]; then
+            info 'menu: back'
             return 1
         fi
-        local nd
-        nd="$(panel_domain_normalize "$d")" \
-            || { warn "menu: '${d}' is not a valid FQDN — expected like panel.example.com"; continue; }
-        d="$nd"
-        # DNS pre-check: ACME issuance fails for a name that does not resolve
-        # to THIS host — say so loudly BEFORE the install starts
-        host_ips="$(trun 10 hostname -I 2>/dev/null || true)"
-        if have getent; then
-            ip="$(trun 10 getent hosts "$d" 2>/dev/null | awk '{print $1; exit}' || true)"
-            if [[ -z "$ip" ]]; then
-                warn "menu: DNS — '${d}' does not resolve yet; Let's Encrypt (ACME) WILL FAIL until its A/AAAA record points at this server"
-                menu_confirm "  continue with '${d}' anyway? [y/N]: " || { info "menu: back to the domain prompt"; continue; }
-            elif ! printf ' %s ' "${host_ips:-}" | grep -qF " ${ip} "; then
-                warn "menu: DNS — '${d}' resolves to ${ip}, which is NOT one of this host's addresses (${host_ips:-unknown}); Let's Encrypt (ACME) WILL FAIL"
-                menu_confirm "  continue with '${d}' anyway? [y/N]: " || { info "menu: back to the domain prompt"; continue; }
-            fi
-        else
-            warn "menu: getent unavailable — DNS pre-check skipped (ACME may fail if DNS is wrong)"
-        fi
+        d="$(panel_domain_normalize "$d")" \
+            || { warn 'menu: expected a valid FQDN like panel.example.com'; continue; }
+        panel_dns_check "$d" || continue
         DOMAIN="$d"
         info "menu: domain mode selected — ${DOMAIN} (nginx + Let's Encrypt on 443)"
         return 0
@@ -2077,20 +2216,68 @@ menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
 # where is the login, and how long the certificate has left. Every probe is
 # bounded and fail-soft — the menu must never hang or die here.
 # ---------------------------------------------------------------------------
-panel_ssl_domain() { # -> the Let's Encrypt name that belongs to THIS install
-    local d="" rc
-    if [[ -f "$NGINX_SITE" ]]; then
-        d="$(awk '/^[[:space:]]*server_name/{gsub(/;/,"",$2); print $2; exit}' "$NGINX_SITE" 2>/dev/null || true)"
+panel_ssl_domain() { # the domain in the active Quantum site, not a retained cert
+    local d
+    [[ -f "$NGINX_SITE" ]] || return 0
+    d="$(trun 5 awk '/^[[:space:]]*server_name[[:space:]]/{gsub(/;/,"",$2); print $2; exit}' "$NGINX_SITE")" || return 0
+    panel_domain_normalize "$d" || true
+}
+
+panel_owns_renewal() { # a reused or shared certificate is not ours to delete
+    local d="$1" conf="$LE_DIR/renewal/$1.conf"
+    [[ -f "$conf" && ! -L "$conf" ]] || return 1
+    trun 5 awk -v root="$ACME_WEBROOT" -v domain="$d" '
+        function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+        { line = trim($0) }
+        line ~ /^\[/ { in_map = (line == "[[webroot_map]]"); next }
+        line ~ /^[^#;].*=/ {
+            sep = index(line, "="); key = trim(substr(line, 1, sep-1)); val = trim(substr(line, sep+1))
+            if (in_map) {
+                if (key == domain && val == root) own_map = 1
+                else foreign_map = 1
+            } else if (key == "authenticator") webroot = (val == "webroot")
+            else if (key == "webroot_path") {
+                sub(/,[ \t]*$/, "", val); own_path = (trim(val) == root)
+            }
+        }
+        END { exit !(webroot && !foreign_map && (own_map || own_path)) }
+    ' "$conf" 2>/dev/null
+}
+
+panel_ssl_present() {
+    [[ -s "$LE_DIR/live/$1/fullchain.pem" && -s "$LE_DIR/live/$1/privkey.pem" ]]
+}
+
+panel_ssl_usable() { # trusted chain, current validity, hostname and key pair
+    local d="$1" pem="$LE_DIR/live/$1/fullchain.pem" chain="$LE_DIR/live/$1/chain.pem" pub key_pub
+    panel_ssl_present "$d" && [[ -s "$chain" ]] || return 1
+    trun 10 openssl verify -purpose sslserver -verify_hostname "$d" -untrusted "$chain" "$pem" >/dev/null 2>&1 || return 1
+    pub="$(trun 10 openssl x509 -in "$pem" -noout -pubkey 2>/dev/null)" || return 1
+    key_pub="$(trun 10 openssl pkey -in "$LE_DIR/live/$d/privkey.pem" -passin pass: -pubout 2>/dev/null)" || return 1
+    [[ -n "$pub" && "$pub" == "$key_pub" ]]
+}
+
+panel_find_owned_ssl() { # predicate; return a name only when unambiguous
+    local valid="$1" conf d name=""
+    for conf in "$LE_DIR"/renewal/*.conf; do
+        [[ -f "$conf" ]] || continue
+        d="${conf##*/}"; d="${d%.conf}"
+        [[ "$(panel_domain_normalize "$d")" == "$d" ]] || continue
+        panel_owns_renewal "$d" && "$valid" "$d" || continue
+        [[ -z "$name" ]] || return 0
+        name="$d"
+    done
+    printf '%s' "$name"
+}
+
+panel_owned_ssl_domain() {
+    local d
+    d="$(panel_ssl_domain)"
+    if [[ -n "$d" ]]; then
+        if panel_ssl_present "$d" && panel_owns_renewal "$d"; then printf '%s' "$d"; fi
+    else
+        panel_find_owned_ssl panel_ssl_present
     fi
-    if [[ -z "$d" ]]; then
-        for rc in /etc/letsencrypt/renewal/*.conf; do
-            [[ -f "$rc" ]] || continue
-            if grep -q "webroot_path = ${ACME_WEBROOT}" "$rc" 2>/dev/null; then
-                d="$(basename "$rc" .conf)"; break
-            fi
-        done
-    fi
-    printf '%s' "$d"
 }
 
 cert_days_left() { # pem -> whole days left (negative = expired); empty = unreadable
@@ -2276,18 +2463,42 @@ menu_draw_main() { # $1 = source label
     printf '\n'
 }
 
-run_menu() { # sets UNINSTALL/PURGE_SSL/DOMAIN; every exit or EOF stops the script
+menu_panel_action() { # number label color installed
+    local key="$1" label="$2" color="$3" installed="$4" reset="" dim=""
+    if [[ -t 1 ]]; then reset=$'\e[0m'; dim=$'\e[2m'; fi
+    if [[ $installed -eq 1 ]]; then
+        printf '  %s[%s]%s %s\n' "$color" "$key" "$reset" "$label"
+    else
+        printf '  %s[%s] %s (unavailable)%s\n' "$dim" "$key" "$label" "$reset"
+    fi
+}
+
+menu_run_install() {
+    local rc
+    # Catch the result outside the lifecycle. Putting the subshell in an `if`
+    # or `||` list would disable errexit inside every install step.
+    set +e
+    (
+        set -e
+        trap on_exit EXIT
+        trap on_interrupt INT TERM HUP
+        run_install
+    )
+    rc=$?
+    set -e
+    if (( rc != 0 )); then warn "menu: installation failed (exit $rc) — see the errors above"; fi
+    info 'returning to the menu in 3 seconds…'
+    sleep 3
+}
+
+run_menu() { # only uninstall returns to the CLI dispatch below
     local c_off="" c_inst="" c_unin="" c_status="" c_restart="" c_logs="" c_login="" c_admin="" c_exit=""
     if [[ -t 1 ]]; then
         c_off=$'\e[0m' c_inst=$'\e[1;32m' c_unin=$'\e[1;31m'
         c_status=$'\e[1;36m' c_restart=$'\e[1;35m' c_logs=$'\e[1;34m'
         c_login=$'\e[1;33m' c_admin=$'\e[1;37m' c_exit=$'\e[2m'
     fi
-    local installed=0 default_choice=1 choice="" source="standalone"
-    if [[ -x "$BIN" ]]; then
-        installed=1
-        default_choice=3
-    fi
+    local installed default_choice choice source="standalone"
     case "${QUANTUM_INSTALLER_SOURCE:-}" in
         bundle) source="release bundle" ;;
         stored) source="stored copy" ;;
@@ -2295,41 +2506,41 @@ run_menu() { # sets UNINSTALL/PURGE_SSL/DOMAIN; every exit or EOF stops the scri
 
     menu_draw_main "$source"
     while :; do
-        printf "  %s[1]%s Install panel\n" "$c_inst" "$c_off"
-        printf "  %s[2]%s Uninstall\n" "$c_unin" "$c_off"
-        printf "  %s[3]%s Status\n" "$c_status" "$c_off"
-        if [[ $installed -eq 1 ]]; then
-            printf "  %s[4]%s Login details (username / password / URL)\n" "$c_login" "$c_off"
-            printf "  %s[5]%s Admin account\n" "$c_admin" "$c_off"
-            printf "  %s[6]%s Restart panel service\n" "$c_restart" "$c_off"
-            printf "  %s[7]%s Live logs (Ctrl+C to stop)\n" "$c_logs" "$c_off"
-        fi
-        printf "  %s[0]%s Exit\n" "$c_exit" "$c_off"
+        installed=0 default_choice=1
+        if [[ -x "$BIN" ]]; then installed=1 default_choice=3; fi
+        printf '  %s[1]%s Install panel\n' "$c_inst" "$c_off"
+        menu_panel_action 2 'Uninstall' "$c_unin" "$installed"
+        menu_panel_action 3 'Status' "$c_status" "$installed"
+        menu_panel_action 4 'Login details (username / password / URL)' "$c_login" "$installed"
+        menu_panel_action 5 'Admin account' "$c_admin" "$installed"
+        menu_panel_action 6 'Restart panel service' "$c_restart" "$installed"
+        menu_panel_action 7 'Live logs (Ctrl+C to stop)' "$c_logs" "$installed"
+        printf '  %s[0]%s Exit\n' "$c_exit" "$c_off"
         menu_read "  choose [default ${default_choice}]: " || die "menu: input ended (EOF) — no action taken"
-        choice="$MENU_REPLY"
-        [[ -z "$choice" ]] && choice="$default_choice"
+        choice="${MENU_REPLY:-$default_choice}"
+        if [[ $installed -eq 0 && $choice =~ ^[2-7]$ ]]; then
+            warn 'menu: panel is not installed — this action is unavailable'
+            continue
+        fi
         case "$choice" in
-            1) if menu_domain_prompt; then quantum_wipe; return 0; fi ;;
-            2) UNINSTALL=1
-               # Full removal is the only uninstall mode; keep rate-limited
-               # Let's Encrypt certificates unless the operator explicitly opts in.
-               if menu_confirm "  delete the SSL certificate too (Let's Encrypt)? [y/N]: "; then PURGE_SSL=1; fi
-               info "menu: uninstall selected (full removal; SSL $([[ $PURGE_SSL -eq 1 ]] && echo DELETED || echo KEPT))"; return 0 ;;
-            3) print_panel_status; menu_heading "ACTIONS"; printf '\n' ;;
-            4) if [[ $installed -eq 1 ]]; then show_login_details
-               else warn "menu: panel is not installed"; fi ;;
-            5) if [[ $installed -eq 1 ]]; then
-                   run_admin_menu
+            1) if menu_domain_prompt; then
                    quantum_wipe
+                   menu_run_install
                    menu_draw_main "$source"
-               else warn "menu: panel is not installed"; fi ;;
-            6) if [[ $installed -eq 1 ]]; then
-                   if trun 30 systemctl restart quantum-panel; then info "panel restarted"
-                   else warn "restart failed — check: systemctl status quantum-panel"; fi
-               else warn "menu: panel is not installed"; fi ;;
-            7) if [[ $installed -eq 1 ]]; then
-                   trun 900 journalctl -u quantum-panel -f --no-pager || true
-               else warn "menu: panel is not installed"; fi ;;
+               fi ;;
+            2) UNINSTALL=1
+               MENU_SSL_DOMAIN="$(panel_owned_ssl_domain)"
+               if [[ -n "$MENU_SSL_DOMAIN" ]] && menu_confirm "  delete the SSL certificate too (Let's Encrypt: $MENU_SSL_DOMAIN)? [y/N]: "; then
+                   PURGE_SSL=1
+               fi
+               info 'menu: uninstall selected (full removal)'
+               return 0 ;;
+            3) print_panel_status; menu_heading "ACTIONS"; printf '\n' ;;
+            4) show_login_details ;;
+            5) run_admin_menu; quantum_wipe; menu_draw_main "$source" ;;
+            6) if trun 30 systemctl restart quantum-panel; then info "panel restarted"
+               else warn "restart failed — check: systemctl status quantum-panel"; fi ;;
+            7) trun 900 journalctl -u quantum-panel -f --no-pager || true ;;
             0) info "menu: exit"; exit 0 ;;
             *) warn "menu: unknown choice '${choice}' — choose a listed action" ;;
         esac
@@ -2349,61 +2560,11 @@ if [[ ${ORIG_ARGC} -eq 0 || $MENU_REQUESTED -eq 1 ]]; then
     fi
 fi
 
-# Persistent install log (audit P2 #2): everything the installer says is
-# also appended here, so a failed run survives the terminal scroll. 0600 —
-# the output contains the UI base path (an obscurity secret) and URLs.
-INSTALL_LOG="/var/log/quantum-panel-install.log"
-if [[ $EUID -eq 0 ]]; then
-    umask 077; : > "$INSTALL_LOG" 2>/dev/null || INSTALL_LOG=""; umask 022
-    if [[ -n "$INSTALL_LOG" ]]; then
-        exec > >(tee -a "$INSTALL_LOG") 2>&1
-        info "install log: $INSTALL_LOG"
-    fi
+if [[ $UNINSTALL -eq 1 ]]; then
+    need_root
+    start_install_log
+    acquire_lock
+    panel_uninstall
+    exit 0
 fi
-
-if [[ $UNINSTALL -eq 1 ]]; then need_root; panel_uninstall; exit 0; fi
-need_root
-acquire_lock
-if [[ $CHECK_ONLY -eq 1 ]]; then
-    need_systemd
-    check_install
-fi
-# nginx-only (human order 2026-12-01 #2): an install without a domain is
-# refused BEFORE anything is touched. The panel binds loopback, so a missing
-# nginx/certificate can never leave it exposed.
-if [[ -z "$DOMAIN" ]]; then
-    die "this installer is nginx-only: a domain is required.
-  Run: sudo bash $SCRIPT_NAME --domain panel.example.com
-  (the panel binds loopback and is reachable only through nginx + Let's Encrypt)"
-fi
-
-# 12 steps, one short line each with the percent; --check/--verify-only/
-# --uninstall never print a percentage.
-STEP_TOTAL=12
-info "quantum ${VERSION} · installer ${SCRIPT_VERSION} · domain ${DOMAIN}"
-# The step line is printed BEFORE its work, so a slow phase (apt, ACME)
-# always shows what is running right now instead of freezing on the last %.
-step "binary";                  install_binary
-step "console + installer copy"; management_cli_step
-# Binary + checksum verified (fetch_binary dies on mismatch BEFORE this
-# point): only NOW do we require systemd for the unit/service work.
-need_systemd
-step "prerequisites";            panel_prereq_step
-step "service user";             create_user
-step "admin credential";         credential_step
-step "loopback bind";            bind_step
-step "systemd unit";             write_unit
-step "hardening";                hardening_step
-# Proxy the nginx vhost at the ports the PANEL actually uses (panel.json),
-# not at the compiled defaults — a panel moved off 7777 would otherwise get
-# a perfectly valid vhost that answers 502.
-PORT="$(panel_json_port port "$PORT")"
-TLS_PORT="$(panel_json_port tls_port "$TLS_PORT")"
-step "nginx + certificate";      domain_step
-if [[ $UNIT_CHANGED -eq 1 || $DROPIN_CHANGED -eq 1 || $BIND_CHANGED -eq 1 ]]; then
-    RESTART_PANEL=1
-fi
-step "firewall";                 firewall_step
-step "service";                  start_service
-step "verify";                   verify
-print_final_notes
+run_install
