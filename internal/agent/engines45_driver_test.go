@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,7 +129,7 @@ func chiselTestParams(amd, arm, sigAmd, sigArm string) chiselParams {
 // pinned key, enrollment identity, R5 manifest + file endpoints serving
 // the fake artifact, spawn seam (counting + arg leak capture), iptables
 // seam, throwaway config dir.
-func wstTestHarness(t *testing.T, role string) (*WstDriver, *int, *strings.Builder, wstParams) {
+func wstTestHarness(t *testing.T, role string) (*WstDriver, *atomic.Int32, *strings.Builder, wstParams) {
 	t.Helper()
 	body, shaHex, sigB64, pubB64 := engine45TestArtifact(t, "wstunnel_10.1.9", map[string]string{
 		"wstunnel": "#!/bin/sh\n# fake wstunnel: serve client/server\nsleep 3600\n",
@@ -157,11 +158,11 @@ func wstTestHarness(t *testing.T, role string) (*WstDriver, *int, *strings.Build
 		}
 		return nil, fmt.Errorf("unexpected artifact url %q", url)
 	}
-	spawned := 0
+	var spawned atomic.Int32
 	leaked := &strings.Builder{}
 	origSpawn := wstSpawn
 	wstSpawn = func(binPath string, args []string) (frpProcess, error) {
-		spawned++
+		spawned.Add(1)
 		if !strings.HasSuffix(binPath, "wstunnel") {
 			return nil, fmt.Errorf("unexpected binary %q", binPath)
 		}
@@ -183,7 +184,7 @@ func wstTestHarness(t *testing.T, role string) (*WstDriver, *int, *strings.Build
 	return NewWstDriver(), &spawned, leaked, p
 }
 
-func chiselTestHarness(t *testing.T, role string) (*ChiselDriver, *int, *strings.Builder, chiselParams) {
+func chiselTestHarness(t *testing.T, role string) (*ChiselDriver, *atomic.Int32, *strings.Builder, chiselParams) {
 	t.Helper()
 	body, shaHex, sigB64, pubB64 := engine45TestArtifact(t, "chisel_1.10.1", map[string]string{
 		"chisel": "#!/bin/sh\n# fake chisel: serve client/server\nsleep 3600\n",
@@ -210,11 +211,11 @@ func chiselTestHarness(t *testing.T, role string) (*ChiselDriver, *int, *strings
 		}
 		return nil, fmt.Errorf("unexpected artifact url %q", url)
 	}
-	spawned := 0
+	var spawned atomic.Int32
 	leaked := &strings.Builder{}
 	origSpawn := chiselSpawn
 	chiselSpawn = func(binPath string, args []string) (frpProcess, error) {
-		spawned++
+		spawned.Add(1)
 		if !strings.HasSuffix(binPath, "chisel") {
 			return nil, fmt.Errorf("unexpected binary %q", binPath)
 		}
@@ -309,8 +310,8 @@ func TestWstStartManifestPathAndArgsShape(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	defer func() { _ = d.Stop(inst); _ = d.Uninstall(context.Background()) }()
-	if *spawned != 1 {
-		t.Fatalf("spawned=%d, want 1", *spawned)
+	if spawned.Load() != 1 {
+		t.Fatalf("spawned=%d, want 1", spawned.Load())
 	}
 	// The SERVER end renders exactly the pinned v10 server shape.
 	if !strings.Contains(leaked.String(), "server ws://0.0.0.0:18801") {
@@ -323,8 +324,8 @@ func TestWstStartManifestPathAndArgsShape(t *testing.T) {
 	if err := d.Start(context.Background(), inst); err != nil {
 		t.Fatalf("idempotent start: %v", err)
 	}
-	if *spawned != 1 {
-		t.Fatalf("idempotent start re-spawned: %d", *spawned)
+	if spawned.Load() != 1 {
+		t.Fatalf("idempotent start re-spawned: %d", spawned.Load())
 	}
 }
 
@@ -412,21 +413,21 @@ func TestWstSupervisorRestartsAndStopKeepsItDead(t *testing.T) {
 	}
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		if *spawned >= 2 {
+		if spawned.Load() >= 2 {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if *spawned < 2 {
-		t.Fatalf("supervisor did not restart: spawned=%d", *spawned)
+	if spawned.Load() < 2 {
+		t.Fatalf("supervisor did not restart: spawned=%d", spawned.Load())
 	}
 	// Deliberate Stop → the process is killed AND never resurrected.
 	if err := d.Stop(inst); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(300 * time.Millisecond)
-	if *spawned != 2 {
-		t.Fatalf("stop resurrected the process: spawned=%d", *spawned)
+	if spawned.Load() != 2 {
+		t.Fatalf("stop resurrected the process: spawned=%d", spawned.Load())
 	}
 	if runs := d.runs.len(); runs != 0 {
 		t.Fatalf("runs not empty after stop: %d", runs)
@@ -497,8 +498,8 @@ func TestChiselRoleAndArgsShape(t *testing.T) {
 	if role != engineSideClient {
 		t.Fatalf("role = %v, want client", role)
 	}
-	if *spawned != 1 {
-		t.Fatalf("spawned=%d", *spawned)
+	if spawned.Load() != 1 {
+		t.Fatalf("spawned=%d", spawned.Load())
 	}
 	joined := leaked.String()
 	// The client dials the carrier and declares the REVERSE remote.
@@ -532,13 +533,13 @@ func TestChiselSupervisorAndUninstall(t *testing.T) {
 	}
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		if *spawned >= 2 {
+		if spawned.Load() >= 2 {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if *spawned < 2 {
-		t.Fatalf("supervisor did not restart: spawned=%d", *spawned)
+	if spawned.Load() < 2 {
+		t.Fatalf("supervisor did not restart: spawned=%d", spawned.Load())
 	}
 	if err := d.Uninstall(context.Background()); err != nil {
 		t.Fatal(err)

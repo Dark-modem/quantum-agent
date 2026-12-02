@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -445,9 +446,10 @@ func TestFRPManagerReconcile(t *testing.T) {
 
 // fakeFRPProcess runs until signaled, like a real frp process.
 type fakeFRPProcess struct {
-	onKill func()
-	once   sync.Once
-	done   chan error
+	onKill   func()
+	initOnce sync.Once
+	once     sync.Once
+	done     chan error
 }
 
 func (f *fakeFRPProcess) Pid() int { return 4242 }
@@ -467,9 +469,7 @@ func (f *fakeFRPProcess) Done() <-chan error {
 }
 
 func (f *fakeFRPProcess) doneInit() {
-	if f.done == nil {
-		f.done = make(chan error, 1)
-	}
+	f.initOnce.Do(func() { f.done = make(chan error, 1) })
 }
 
 var _ = httptest.NewServer // keep import if unused paths change
@@ -495,9 +495,9 @@ func TestFRPSupervisorRespawns(t *testing.T) {
 	fetchCalls, _, _ := frpSetTestEnv(t)
 	p := frpTestParams()
 	origSpawn := frpSpawn
-	spawns := 0
+	var spawns atomic.Int32
 	frpSpawn = func(binPath, cfgPath string) (frpProcess, error) {
-		spawns++
+		spawns.Add(1)
 		return newDyingFRPProcess(), nil
 	}
 	t.Cleanup(func() { frpSpawn = origSpawn })
@@ -511,20 +511,20 @@ func TestFRPSupervisorRespawns(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for spawns < 2 && time.Now().Before(deadline) {
+	for spawns.Load() < 2 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
-	if spawns < 2 {
-		t.Fatalf("supervisor did not respawn (spawns=%d)", spawns)
+	if spawns.Load() < 2 {
+		t.Fatalf("supervisor did not respawn (spawns=%d)", spawns.Load())
 	}
 	if err := d.Stop(inst); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
-	afterStop := spawns
+	afterStop := spawns.Load()
 	time.Sleep(300 * time.Millisecond)
-	if spawns != afterStop {
-		t.Fatalf("supervisor respawned after Stop (%d -> %d)", afterStop, spawns)
+	if spawns.Load() != afterStop {
+		t.Fatalf("supervisor respawned after Stop (%d -> %d)", afterStop, spawns.Load())
 	}
 	_ = fetchCalls
 }
