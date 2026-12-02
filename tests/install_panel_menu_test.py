@@ -268,6 +268,24 @@ trun() {
             self.assertNotIn(label, output)
         self.assertIn("menu: panel is not installed", output)
 
+    def test_install_lock_does_not_hide_binary_errors(self):
+        text = INSTALLER.read_text(encoding="utf-8")
+        acquire_lock = section(text, "acquire_lock() {", "need_root()")
+        acquire_lock = acquire_lock.replace("[[ $EUID -eq 0 ]]", "[[ 0 -eq 0 ]]")
+        acquire_lock = acquire_lock.replace("/run/quantum-panel-install.lock",
+                                            str(self.root / "install.lock"))
+        script = r'''set -euo pipefail
+have() { command -v "$1" >/dev/null 2>&1; }
+die() { printf '[quantum] ERROR: %s\n' "$*" >&2; exit 1; }
+''' + acquire_lock + r'''
+acquire_lock
+die "cannot read --binary: fixture-missing"
+'''
+        result = subprocess.run([BASH, "-c", script], text=True, capture_output=True,
+                                env=self.env, start_new_session=True, timeout=6)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("ERROR: cannot read --binary: fixture-missing", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

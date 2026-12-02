@@ -109,7 +109,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.1"
+SCRIPT_VERSION="v1.7.2"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -158,6 +158,18 @@ step()  { # step "<short label>" — one counted line with the percent
 have()  { command -v "$1" >/dev/null 2>&1; }
 trun()  { timeout --kill-after=5 "$1" "${@:2}"; }
 
+# /tmp is often a small tmpfs that is already full on this host; the panel
+# binary needs ~22 MB. Never let a full /tmp turn the binary step into a
+# silent exit with curl (23).
+if [[ -z "${TMPDIR:-}" || "${TMPDIR:-}" == /tmp ]]; then
+    if [[ -d /var/tmp && -w /var/tmp ]]; then export TMPDIR=/var/tmp; fi
+fi
+installer_tmpdir() {
+    local d="${TMPDIR:-/tmp}"
+    [[ -d "$d" && -w "$d" ]] || d=/tmp
+    printf '%s' "$d"
+}
+
 # ---------------------------------------------------------------------------
 # Interruption discipline (human order 2026-12-01 #6): every step below is
 # idempotent, every temp file is removed on ANY exit, and a second installer
@@ -185,7 +197,10 @@ acquire_lock() {
     # so an interrupted run never blocks the retry.
     [[ $EUID -eq 0 ]] || return 0
     have flock || return 0
-    exec 9>/run/quantum-panel-install.lock 2>/dev/null || return 0
+    # Redirect stderr ONLY while opening the lock. `exec ... 2>/dev/null`
+    # without a command makes the stderr redirection permanent, hiding every
+    # later installer error (notably a failing binary step).
+    if ! { exec 9>/run/quantum-panel-install.lock; } 2>/dev/null; then return 0; fi
     flock -n 9 || die "another Quantum installer is running (lock: /run/quantum-panel-install.lock) — nothing was changed"
     return 0
 }
@@ -548,26 +563,49 @@ fetch_binary() { # dest
         [[ "$got" == "$CHECKSUM" ]] || die "checksum mismatch for $BINARY (expected $CHECKSUM, got $got)"
         return 0
     fi
+    # The release bundle already carries the signed binary next to this
+    # script. Use it instead of downloading 22 MB again: on a host whose
+    # /tmp was full that download died with curl (23) while the lock hid the
+    # error, and the install stopped at "[1/12] binary".
+    local here asset sums want got
+    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+    asset="quantum-panel-linux-${arch}"
+    if [[ -n "$here" && -r "${here}/bin/${asset}" && -r "${here}/bin/checksums.txt" ]]; then
+        cp -f "${here}/bin/${asset}" "$dest" || die "cannot copy the bundled ${asset} into $dest (disk full?)"
+        want="$(trun 10 awk -v a="$asset" '$2==a || $2=="*"a {print $1}' "${here}/bin/checksums.txt")"
+        got="$(trun 60 sha256sum "$dest" | awk '{print $1}')"
+        [[ -n "$want" && "$got" == "$want" ]] \
+            || die "bundled ${asset} checksum mismatch (expected ${want:-missing}, got ${got:-unreadable})"
+        vlog "using the verified binary from the release bundle"
+        return 0
+    fi
     have curl || have wget || die "need curl or wget"
     if [[ "$VERSION" == "latest" ]]; then
         VERSION="$(release_latest)" || die "cannot resolve the latest release tag"
     fi
     local base="https://github.com/${REPO}/releases/download/${VERSION}"
-    local asset="quantum-panel-linux-${arch}"
-    local sums; sums="$(mktemp -t quantum-sums.XXXXXX)"
+    sums="$(mktemp "$(installer_tmpdir)/quantum-sums.XXXXXX")" \
+        || die "cannot create a temp file in $(installer_tmpdir) — is the disk full?"
     vlog "downloading ${asset} (${VERSION})"
     download "$base/$asset" "$dest" || { rm -f "$sums"; die "download failed: $asset"; }
     download "$base/checksums.txt" "$sums" || { rm -f "$sums"; die "download failed: checksums.txt (refusing an unverified binary)"; }
-    local want; want="$(trun 10 awk -v a="$asset" '$2==a || $2=="*"a {print $1}' "$sums")"
+    want="$(trun 10 awk -v a="$asset" '$2==a || $2=="*"a {print $1}' "$sums")"
     rm -f "$sums"
     [[ -n "$want" ]] || die "checksums.txt has no entry for $asset"
-    local got; got="$(trun 60 sha256sum "$dest" | awk '{print $1}')"
+    got="$(trun 60 sha256sum "$dest" | awk '{print $1}')"
     [[ "$got" == "$want" ]] || die "checksum mismatch for $asset (expected $want, got $got)"
     return 0
 }
 
 install_binary() {
-    local tmp; tmp="$(mktemp -t quantum-panel-bin.XXXXXX)"
+    local space
+    space="$(df -Pk "$(installer_tmpdir)" 2>/dev/null | awk 'NR==2{print $4}')"
+    if [[ -n "$space" ]] && (( space < 65536 )); then
+        die "only ${space} KB free in $(installer_tmpdir); the panel binary needs ~64 MB. Free space and re-run the same command."
+    fi
+    local tmp
+    tmp="$(mktemp "$(installer_tmpdir)/quantum-panel-bin.XXXXXX")" \
+        || die "cannot create a temp file in $(installer_tmpdir) — is the disk full?"
     fetch_binary "$tmp"
     local new; new="$(trun 60 sha256sum "$tmp" | awk '{print $1}')"
     [[ -n "$new" ]] || { rm -f "$tmp"; die "cannot hash the fetched binary"; }
