@@ -109,7 +109,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.2"
+SCRIPT_VERSION="v1.7.3"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -614,8 +614,17 @@ install_binary() {
     if [[ -n "$cur" && "$cur" == "$new" ]]; then
         rm -f "$tmp"; vlog "binary already current (sha256 ${new:0:12}…)"; return 0
     fi
-    [[ -x "$BIN" ]] && cp -a "$BIN" "${BIN}.bak"
-    install -o root -g root -m 0755 "$tmp" "${BIN}.new" && mv -f "${BIN}.new" "$BIN"
+    if [[ -x "$BIN" ]] && ! cp -a "$BIN" "${BIN}.bak"; then
+        warn "could not back up $BIN — continuing with the new binary"
+    fi
+    if ! install -o root -g root -m 0755 "$tmp" "${BIN}.new"; then
+        rm -f "$tmp"
+        die "could not write ${BIN}.new (read-only /usr/local/bin or full disk?)"
+    fi
+    if ! mv -f "${BIN}.new" "$BIN"; then
+        rm -f "$tmp"
+        die "could not move the new binary into $BIN"
+    fi
     rm -f "$tmp"
     REPLACED_BINARY=1
     vlog "installed $BIN (sha256 ${new:0:12}…)"
@@ -639,7 +648,8 @@ write_unit() {
     local caps="CapabilityBoundingSet="
     (( PORT < 1024 )) && caps="AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
-    local tmp; tmp="$(mktemp -t quantum-panel-unit.XXXXXX)"
+    local tmp; tmp="$(mktemp -t quantum-panel-unit.XXXXXX)" \
+        || die "cannot create a temp file for the systemd unit (disk full?)"
     trap 'rm -f "$tmp"' RETURN
     cat > "$tmp" <<UNIT
 # managed by install-panel.sh (phase59/installer-v2) — edits belong in the installer
@@ -684,8 +694,9 @@ UNIT
         vlog "systemd unit already up to date"
     else
         [[ -f "$UNIT" ]] && cp -a "$UNIT" "${UNIT}.bak"
-        install -m 0644 "$tmp" "$UNIT"
-        trun 15 systemctl daemon-reload
+        install -m 0644 "$tmp" "$UNIT" || die "could not write $UNIT"
+        trun 15 systemctl daemon-reload \
+            || warn "systemctl daemon-reload failed — the unit may not be picked up"
         UNIT_CHANGED=1
         vlog "wrote hardened unit $UNIT (sandbox: strict, LimitNOFILE=2097152)"
     fi
@@ -1366,7 +1377,8 @@ NGXMAP
     if [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]]; then have_cert=1; fi
 
     # snapshot OUR OWN nginx files (never anyone else's) for the rollback path
-    local snap; snap="$(mktemp -d -t quantum-nginx-snap.XXXXXX)"
+    local snap; snap="$(mktemp -d -t quantum-nginx-snap.XXXXXX)" \
+        || die "cannot create the nginx rollback snapshot (disk full?) — nothing was changed"
     local had_vhost=0 had_catch=0
     if [[ -e "$NGINX_SITE" ]]; then had_vhost=1; cp -a "$NGINX_SITE" "$snap/vhost"; fi
     if [[ -e "$CATCHALL_SITE" ]]; then had_catch=1; cp -a "$CATCHALL_SITE" "$snap/catchall"; fi
@@ -1608,9 +1620,11 @@ start_service() {
     if [[ $REPLACED_BINARY -eq 1 || $RESTART_PANEL -eq 1 ]] \
         && trun 15 systemctl is-active --quiet quantum-panel.service; then
         vlog "panel service config changed this run — restarting the already-active service"
-        trun 30 systemctl restart quantum-panel.service
+        trun 30 systemctl restart quantum-panel.service \
+            || warn "restart failed — checking the service state below"
     fi
-    trun 30 systemctl enable --now quantum-panel.service >/dev/null
+    trun 30 systemctl enable --now quantum-panel.service >/dev/null 2>&1 \
+        || warn "systemctl enable --now failed — checking the service state below"
     sleep 2
     if ! trun 15 systemctl is-active --quiet quantum-panel.service; then
         warn "service failed — rolling the binary back if we replaced it"
@@ -1748,7 +1762,8 @@ verify_binary_only() {
     fi
     local base="https://github.com/${REPO}/releases/download/${VERSION}"
     local asset="quantum-panel-linux-${arch}"
-    src="$(mktemp -t quantum-verify.XXXXXX)"
+    src="$(mktemp -t quantum-verify.XXXXXX)" \
+        || die "verify-only: cannot create a temp file (disk full?)"
     download "$base/$asset" "$src" || die "verify-only: download failed: $asset"
     local sums; sums="$(mktemp -t quantum-sums.XXXXXX)"
     download "$base/checksums.txt" "$sums" || die "verify-only: download failed: checksums.txt"
