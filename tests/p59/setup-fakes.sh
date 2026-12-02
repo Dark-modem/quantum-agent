@@ -1,20 +1,37 @@
 #!/usr/bin/env bash
-# tests/p59/setup-fakes.sh <certbot-mode: success|fail|absent>
+# tests/p59/setup-fakes.sh <success|fail|absent|dns-only>
 #
-# Runs INSIDE the quantum-test-devinstall-panel container. Prepares the fake
-# environment for install-panel.sh domain-mode tests:
-#   - fake systemctl: the panel unit pretends active; nginx ops run the REAL
-#     nginx binary (so nginx -t / serve / reload are exercised for real)
-#   - fake certbot per mode: success (issues a self-signed stand-in into
-#     /etc/letsencrypt + writes a webroot renewal conf), fail (exit 1 with a
-#     recognisable stderr line), absent (no binary; the installer's apt
-#     fallback is stubbed separately by the test via a failing apt-get on PATH)
-#   - loopback listeners on 127.0.0.1:7777 + 7443 standing in for the panel
-#     (the fake panel binary does not serve)
-#   - state reset: stops nginx, wipes everything the installer creates, and
-#     plants a FOREIGN marker that must survive --uninstall
-set -u
+# Runs only in the named installer test containers. Both get local name and
+# host-address fixtures; the phase59 container also gets real nginx behind
+# a fake systemctl, fake Certbot, and an HTTP panel stand-in.
+set -eu
 MODE="${1:-success}"
+if [[ ! -f /.dockerenv ]]; then
+    printf 'setup-fakes: requires an installer test container\n' >&2
+    exit 1
+fi
+case "$(</etc/hostname):$MODE" in
+    quantum-test-installers:dns-only|quantum-test-devinstall-panel:success|quantum-test-devinstall-panel:fail|quantum-test-devinstall-panel:absent) ;;
+    *) printf 'setup-fakes: unexpected container or mode\n' >&2; exit 1 ;;
+esac
+
+# glibc looks up the trailing dot literally in /etc/hosts. Disable DNS for
+# these containers after apt setup so even an unknown test name stays local.
+for addr in 127.0.0.1 ::1; do
+    entry="$addr panel.test.example panel.test.example."
+    grep -Fxq "$entry" /etc/hosts || printf '%s\n' "$entry" >> /etc/hosts
+done
+sed -i 's/^hosts:.*/hosts: files/' /etc/nsswitch.conf
+cat > /usr/local/bin/hostname <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = -I ]; then
+    printf '127.0.0.1 ::1\n'
+else
+    exec /bin/hostname "$@"
+fi
+EOF
+chmod 755 /usr/local/bin/hostname
+[[ "$MODE" != dns-only ]] || exit 0
 
 pkill -f qtest-listen.py 2>/dev/null || true
 if [ -x /usr/sbin/nginx ] && [ -e /run/nginx.pid ]; then
@@ -41,6 +58,7 @@ rm -f /etc/nginx/sites-enabled/quantum-panel.conf \
       /etc/nginx/sites-available/quantum-panel-catchall.conf \
       /etc/nginx/conf.d/quantum-panel-map.conf
 rm -rf /etc/systemd/system/quantum-panel.service.d
+rm -f /etc/systemd/system/quantum-panel.service
 rm -f /etc/sysctl.d/99-quantum-panel.conf /etc/sysctl.d/99-quantum-panel-swap.conf
 rm -f /etc/modules-load.d/quantum-panel.conf
 rm -f /etc/systemd/system/quantum-tuner.service /usr/local/bin/quantum-panel-tuner.sh
@@ -74,70 +92,107 @@ exit 0
 EOF
 chmod 755 /usr/local/bin/systemctl
 
-# --- fake certbot (NOT the real one: no network ACME in tests) ---
-rm -f /usr/local/bin/certbot
-if [ "$MODE" != "absent" ]; then
-    cat > /usr/local/bin/certbot <<EOF
-#!/bin/bash
-# delete subcommand (uninstall --purge-ssl path): remove exactly the lineage
-if [ "\$1" = "delete" ]; then
-    CN=""
-    prev=""
-    for a in "\$@"; do
-        if [ "\$prev" = "--cert-name" ]; then CN="\$a"; fi
-        prev="\$a"
-    done
-    rm -rf "/etc/letsencrypt/live/\$CN" "/etc/letsencrypt/archive/\$CN"
-    rm -f "/etc/letsencrypt/renewal/\$CN.conf"
-    echo "Mock certbot: deleted \$CN"
+# --- fake certbot (never talks to an ACME server) ---
+STATE=/tmp/qtest-phase59
+rm -rf "$STATE"
+install -d -m 0700 "$STATE"
+rm -f /usr/local/bin/certbot /usr/local/bin/apt-get
+if [[ "$MODE" == absent ]]; then
+    # Fail the installer's apt fallback without ever reaching a mirror.
+    printf '#!/bin/sh\nexit 100\n' > /usr/local/bin/apt-get
+    chmod 755 /usr/local/bin/apt-get
+else
+    if [[ "$MODE" == success ]]; then
+        # Only installer/test subprocesses trust this ephemeral CA.
+        openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+            -keyout "$STATE/ca.key" -out "$STATE/ca.pem" -subj '/CN=Quantum Fixture CA' \
+            -addext 'basicConstraints=critical,CA:TRUE' \
+            -addext 'keyUsage=critical,keyCertSign,cRLSign' 2>/dev/null
+    fi
+    {
+        printf '#!/bin/bash\nset -eu\nMODE=%q\nSTATE=%q\n' "$MODE" "$STATE"
+        cat <<'EOF'
+subcommand="$1"
+shift
+name="" domain="" webroot=""
+while (( $# )); do
+    case "$1" in
+        --cert-name) name="$2"; shift ;;
+        -d) domain="$2"; shift ;;
+        -w) webroot="$2"; shift ;;
+    esac
+    shift
+done
+[[ "$name" == panel.test.example ]] || { echo 'Mock certbot: expected the fixture --cert-name' >&2; exit 2; }
+live="/etc/letsencrypt/live/$name"
+archive="/etc/letsencrypt/archive/$name"
+renewal="/etc/letsencrypt/renewal/$name.conf"
+if [[ "$subcommand" == delete ]]; then
+    [[ -f "$renewal" ]]
+    rm -rf "$live" "$archive"
+    rm -f "$renewal"
+    printf '%s\n' "$name" > "$STATE/certbot-delete"
     exit 0
 fi
-DOM=""
-prev=""
-for a in "\$@"; do
-    if [ "\$prev" = "-d" ]; then DOM="\$a"; fi
-    prev="\$a"
-done
-if [ "$MODE" = "fail" ]; then
-    echo "Mock certbot: simulated ACME failure (exact-error assertion line)" >&2
+[[ "$subcommand" == certonly && "$domain" == "$name" && "$webroot" == /var/www/acme ]]
+if [[ "$MODE" == fail ]]; then
+    echo 'Mock certbot: simulated ACME failure (exact-error assertion line)' >&2
     exit 1
 fi
-mkdir -p "/etc/letsencrypt/live/\$DOM" /etc/letsencrypt/renewal
-openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
-    -keyout "/etc/letsencrypt/live/\$DOM/privkey.pem" \
-    -out  "/etc/letsencrypt/live/\$DOM/fullchain.pem" \
-    -subj "/CN=\$DOM" 2>/dev/null
-# real certbot writes chain.pem; the hardened vhost pins it (ssl_trusted_certificate)
-cp "/etc/letsencrypt/live/\$DOM/fullchain.pem" "/etc/letsencrypt/live/\$DOM/chain.pem"
-printf 'renewalparams:\n  authenticator = webroot\n  webroot_path = /var/www/acme\n' \
-    > "/etc/letsencrypt/renewal/\$DOM.conf"
-echo "Mock certbot: certificate issued for \$DOM"
-exit 0
+umask 077
+mkdir -p "$live" "$archive" "$(dirname "$renewal")"
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$domain" \
+    -keyout "$archive/privkey1.pem" -out "$STATE/leaf.csr" 2>/dev/null
+openssl x509 -req -in "$STATE/leaf.csr" -CA "$STATE/ca.pem" -CAkey "$STATE/ca.key" \
+    -CAcreateserial -days 7 -out "$archive/cert1.pem" \
+    -extfile <(printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$domain") 2>/dev/null
+cp "$STATE/ca.pem" "$archive/chain1.pem"
+cat "$archive/cert1.pem" "$archive/chain1.pem" > "$archive/fullchain1.pem"
+for kind in cert chain fullchain privkey; do
+    ln -sfn "../../archive/$name/${kind}1.pem" "$live/$kind.pem"
+done
+cat > "$renewal" <<RENEW
+archive_dir = $archive
+cert = $live/cert.pem
+privkey = $live/privkey.pem
+chain = $live/chain.pem
+fullchain = $live/fullchain.pem
+[renewalparams]
+authenticator = webroot
+webroot_path = $webroot,
+[[webroot_map]]
+$domain = $webroot
+RENEW
 EOF
+    } > /usr/local/bin/certbot
     chmod 755 /usr/local/bin/certbot
 fi
 
-# --- loopback listeners standing in for the panel binary ---
-# selectors-based: a sequential accept() loop would block one port forever
-# behind the other (found live: the :443 proxy probe hung because the loop
-# sat in 7443.accept() while 7777 connections piled up in the backlog).
+# Nginx must get a real 200 at the installed base path, not just connect.
 cat > /usr/local/bin/qtest-listen.py <<'EOF'
-import selectors, socket
-sel = selectors.DefaultSelector()
-for p in (7777, 7443):
-    s = socket.socket()
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", p))
-    s.listen(64)
-    s.setblocking(False)
-    sel.register(s, selectors.EVENT_READ)
-while True:
-    for key, _ in sel.select(timeout=0.2):
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Panel(BaseHTTPRequestHandler):
+    def do_GET(self):
         try:
-            key.fileobj.accept()[0].close()
-        except OSError:
-            pass
+            with open("/etc/quantum-panel/panel.json", encoding="utf-8") as config:
+                base = json.load(config)["base_path"].strip("/")
+        except (OSError, ValueError, KeyError):
+            base = ""
+        self.send_response(200 if base and self.path == f"/{base}/" else 404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_args):
+        pass
+
+
+ThreadingHTTPServer(("127.0.0.1", 7777), Panel).serve_forever()
 EOF
-nohup python3 /usr/local/bin/qtest-listen.py >/tmp/qtest-listen.log 2>&1 &
+nohup python3 -I /usr/local/bin/qtest-listen.py </dev/null >/tmp/qtest-listen.log 2>&1 &
+listener_pid=$!
 sleep 0.3
+kill -0 "$listener_pid"
 echo "fakes ready (certbot mode: $MODE)"

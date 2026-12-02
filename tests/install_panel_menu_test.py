@@ -43,6 +43,7 @@ SCRIPT_VERSION="v9.1.0-demo"
 VERSION="${FIXTURE_TARGET:-v9.1.0-demo}"
 BINARY="${FIXTURE_BINARY:-$FIXTURE_ROOT/verified-panel}"
 DOMAIN=""
+CHECKSUM=fixture-checksum
 UNINSTALL=0 PURGE_SSL=0
 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT=7443
 ORIG_ARGC=${FIXTURE_ARGC:-1}
@@ -79,6 +80,17 @@ print_panel_status() {
           + r'''# Overrides for host-only actions (defined after the extracted code).
 show_login_details() { printf 'FIXTURE_LOGIN user=demo\n'; menu_read '  [Enter] back: ' || true; }
 menu_domain_prompt() { DOMAIN=panel.example.test; }
+panel_owned_ssl_domain() { printf '%s' "${FIXTURE_SSL:-}"; }
+on_exit() { :; }
+on_interrupt() { exit 130; }
+sleep() { printf 'FIXTURE_DELAY %s\n' "$1"; }
+run_install() {
+    printf 'FIXTURE_INSTALL domain=%s version=%s binary=%s checksum=%s\n' "$DOMAIN" "$VERSION" "$BINARY" "$CHECKSUM"
+    if [[ ${FIXTURE_INSTALL_FAIL:-0} == 1 ]]; then false; fi
+    touch "$BIN"
+    chmod 700 "$BIN"
+    printf 'FIXTURE_INSTALL_COMPLETE\n'
+}
 # Same gate as production: --menu always opens the menu; a flag-less run
 # opens it only when the test drives it (QUANTUM_FORCE_MENU).
 if [[ ${MENU_REQUESTED} -eq 1 ]]; then
@@ -217,9 +229,17 @@ trun() {
         for keys, expected in (("2\n\n", "uninstall=1 ssl=0 domain="),
                                ("2\ny\n", "uninstall=1 ssl=1 domain=")):
             with self.subTest(action=expected):
-                rc, output = self.run_headless(keys, QUANTUM_FORCE_MENU="1")
+                rc, output = self.run_headless(keys, QUANTUM_FORCE_MENU="1", FIXTURE_SSL="panel.example.test")
                 self.assertEqual(rc, 0, output)
+                self.assertIn("delete the SSL certificate", output)
                 self.assertIn("INSTALL_ACTION " + expected, output)
+
+    def test_uninstall_without_owned_certificate_does_not_prompt(self):
+        self.installed()
+        rc, output = self.run_headless("2\n", QUANTUM_FORCE_MENU="1")
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn("delete the SSL certificate", output)
+        self.assertIn("INSTALL_ACTION uninstall=1 ssl=0", output)
 
     def test_login_details_button(self):
         self.installed()
@@ -260,13 +280,38 @@ trun() {
                 self.assertNotIn("FIXTURE_CONSOLE account refresh=1", output)
                 self.assertNotIn("INSTALL_ACTION", output)
 
-    def test_buttons_hidden_without_an_installed_panel(self):
-        rc, output = self.run_headless("4\n5\n6\n7\n0\n", QUANTUM_FORCE_MENU="1")
+    def test_buttons_are_visible_but_cannot_run_without_an_installed_panel(self):
+        rc, output = self.run_headless("2\n3\n4\n5\n6\n7\n0\n", QUANTUM_FORCE_MENU="1")
         self.assertEqual(rc, 0, output)
-        for label in ("[4] Login", "[5] Admin", "[6] Restart", "[7] Live", "FIXTURE_CONSOLE",
-                      "FIXTURE_LOGIN", "INSTALL_ACTION"):
-            self.assertNotIn(label, output)
-        self.assertIn("menu: panel is not installed", output)
+        for number in range(2, 8):
+            self.assertRegex(output, rf"\[{number}\] [^\n]+\(unavailable\)")
+        self.assertIn("[1] Install panel\n", output)
+        self.assertIn("[0] Exit\n", output)
+        for action in ("delete the SSL certificate", "FIXTURE_COMMAND", "FIXTURE_CONSOLE",
+                       "FIXTURE_LOGIN", "INSTALL_ACTION", "FIXTURE_INSTALL"):
+            self.assertNotIn(action, output)
+        self.assertEqual(output.count("menu: panel is not installed"), 6, output)
+
+    def test_menu_install_returns_after_delay_with_updated_status(self):
+        rc, output = self.run_headless("1\n0\n", QUANTUM_FORCE_MENU="1")
+        self.assertEqual(rc, 0, output)
+        self.assertIn(f"FIXTURE_INSTALL domain=panel.example.test version=v9.1.0-demo "
+                      f"binary={self.root / 'verified-panel'} checksum=fixture-checksum", output)
+        self.assertLess(output.index("FIXTURE_INSTALL_COMPLETE"), output.index("FIXTURE_DELAY 3"))
+        self.assertLess(output.index("FIXTURE_DELAY 3"), output.index("panel    installed"))
+        self.assertIn("choose [default 3]", output)
+        self.assertIn("menu: exit", output)
+        self.assertNotIn("INSTALL_ACTION", output)
+
+    def test_failed_install_stops_work_then_returns_to_menu(self):
+        rc, output = self.run_headless("1\n0\n", QUANTUM_FORCE_MENU="1", FIXTURE_INSTALL_FAIL="1")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("installation failed (exit 1)", output)
+        self.assertIn("FIXTURE_DELAY 3", output)
+        self.assertIn("menu: exit", output)
+        self.assertNotIn("FIXTURE_INSTALL_COMPLETE", output)
+        self.assertEqual(output.count("choose [default 1]"), 2, output)
+        self.assertFalse((self.root / "panel").exists())
 
     def test_install_lock_does_not_hide_binary_errors(self):
         text = INSTALLER.read_text(encoding="utf-8")
@@ -285,6 +330,92 @@ die "cannot read --binary: fixture-missing"
                                 env=self.env, start_new_session=True, timeout=6)
         self.assertEqual(result.returncode, 1, result)
         self.assertIn("ERROR: cannot read --binary: fixture-missing", result.stderr)
+
+    # -- install lock -------------------------------------------------------
+    #
+    # 2026-12-02 field report: after a Ctrl+C during the certbot step the
+    # retry died with "another Quantum installer is running" and no clue which
+    # process kept the lock (a descendant such as apt or the log tee inherits
+    # the lock fd). The lock now records its owner, reclaims a lock whose
+    # owner is gone, and names the holding PID.
+    def lock_script(self):
+        text = INSTALLER.read_text(encoding="utf-8")
+        body = section(text, "acquire_lock() {", "need_root()  {")
+        body = body.replace("[[ $EUID -eq 0 ]]", "[[ 0 -eq 0 ]]")
+        body = body.replace("/run/quantum-panel-install.lock", str(self.root / "install.lock"))
+        body = body.replace("/run/quantum-panel-install.pid", str(self.root / "install.pid"))
+        head = ('set -euo pipefail\n'
+                'have() { command -v "$1" >/dev/null 2>&1; }\n'
+                'die() { printf "ERROR: %s\\n" "$*" >&2; exit 1; }\n')
+        script = self.root / "acquire.sh"
+        script.write_text(head + body + "\nacquire_lock\nprintf 'ACQUIRED\\n'\n")
+        return script
+
+    def hold_lock(self):
+        if not (Path("/usr/bin/flock").exists() or Path("/bin/flock").exists()):
+            self.skipTest("flock is not installed")
+        holder = subprocess.Popen(
+            [BASH, "-c",
+             'exec 9>"%s"; flock -n 9 || exit 9; printf "%%s" "$BASHPID" > "%s"; sleep 20'
+             % (self.root / "install.lock", self.root / "holder.pid")])
+        def reap_holder():
+            if holder.poll() is None:
+                holder.kill()
+            holder.wait(timeout=5)
+
+        self.addCleanup(reap_holder)
+        for _ in range(200):
+            if (self.root / "holder.pid").exists() and (self.root / "holder.pid").read_text():
+                return (self.root / "holder.pid").read_text().strip()
+            time.sleep(0.02)
+        self.fail("the fixture lock holder never started")
+
+    def test_install_lock_names_the_process_that_holds_it(self):
+        script = self.lock_script()
+        pid = self.hold_lock()
+        (self.root / "install.pid").write_text(pid)
+        result = subprocess.run([BASH, str(script)], text=True, capture_output=True,
+                                env=self.env, timeout=10)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("another Quantum installer is running", result.stderr)
+        self.assertIn(pid, result.stderr)
+        self.assertNotIn("ACQUIRED", result.stdout)
+
+    def test_stopped_package_manager_is_reported_without_signals(self):
+        text = INSTALLER.read_text(encoding="utf-8")
+        script = r'''set -euo pipefail
+warn() { printf '%s\n' "$*" >&2; }
+vlog() { :; }
+info() { :; }
+kill() { printf 'unexpected process signal\n'; }
+trun() { printf 'unexpected package operation\n'; }
+''' + section(text, "proc_state() {", "# /tmp is often") + section(
+            text, "apt_install() {", "apply_sysctl_file() {") + r'''
+procs_holding() { printf '314159\n'; }
+proc_state() { printf 'T'; }
+apt_install certbot
+'''
+        result = subprocess.run([BASH, "-c", script], text=True, capture_output=True,
+                                env=self.env, timeout=6)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("suspended", result.stderr)
+        self.assertIn("314159", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_live_installer_lock_cannot_be_replaced_by_stale_metadata(self):
+        script = self.lock_script()
+        self.hold_lock()
+        lock = self.root / "install.lock"
+        inode = lock.stat().st_ino
+        dead = subprocess.Popen([BASH, "-c", "exit 0"])
+        dead.wait()
+        (self.root / "install.pid").write_text(str(dead.pid))
+        result = subprocess.run([BASH, str(script)], text=True, capture_output=True,
+                                env=self.env, timeout=10)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertNotIn("ACQUIRED", result.stdout)
+        self.assertIn("another Quantum installer is running", result.stderr)
+        self.assertEqual(lock.stat().st_ino, inode)
 
 
 if __name__ == "__main__":

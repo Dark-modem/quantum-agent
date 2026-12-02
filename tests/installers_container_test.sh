@@ -60,9 +60,10 @@ echo "binary sha256: $REAL_SUM"
 
 echo "== container up =="
 docker rm -f "$CT" >/dev/null 2>&1 || true
-docker run -d --name "$CT" -v "${WINMOUNT}:/work" ubuntu:24.04 sleep 1200 >/dev/null
+docker run -d --name "$CT" --hostname "$CT" -v "${WINMOUNT}:/work" ubuntu:24.04 sleep 1200 >/dev/null
 docker exec "$CT" bash -c "apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq shellcheck openssl curl python3 >/dev/null 2>&1" \
     || { echo "SKIP: container apt failed (no network?)"; exit 0; }
+MSYS_NO_PATHCONV=1 docker exec "$CT" bash /work/tests/p59/setup-fakes.sh dns-only >/dev/null
 BIN_IN="/work/tests/.installer-work/quantum-agent-linux-amd64"
 
 pass=0; fail=0
@@ -163,12 +164,12 @@ fi
 # ---- Phase-59 installer-v2: --domain nginx/ACME flow + host hardening ----
 # A SECOND container (quantum-test-devinstall-panel) with the real nginx
 # binary, a faked systemctl (panel unit "active", nginx ops REAL), a faked
-# certbot per mode, a stand-in panel binary and loopback listeners on the
-# panel ports. The installer's additive-hardening files are asserted too.
+# certbot per mode, a stand-in panel binary and a loopback HTTP upstream.
+# The installer's additive-hardening files are asserted too.
 
 echo "== 11. phase59 container up (nginx + procps + fakes) =="
 docker rm -f "$CT2" >/dev/null 2>&1 || true
-docker run -d --name "$CT2" -v "${WINMOUNT}:/work" ubuntu:24.04 sleep 1800 >/dev/null
+docker run -d --name "$CT2" --hostname "$CT2" -v "${WINMOUNT}:/work" ubuntu:24.04 sleep 1800 >/dev/null
 if ! docker exec "$CT2" bash -c "apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx openssl python3 curl procps fail2ban irqbalance unattended-upgrades >/dev/null 2>&1"; then
     echo "  SKIP: phase59 container apt failed (no network?) — domain tests not run"
     bad "phase59 container setup"
@@ -178,13 +179,22 @@ cp tests/p59/fake-panel.sh "$WORK/fake-panel.sh"
 FAKE_IN="/work/tests/.installer-work/fake-panel.sh"
 FAKE_SUM="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" sha256sum "$FAKE_IN" | awk '{print $1}')"
 
+setup_phase59() {
+    MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh "$@" >/dev/null
+}
+
+panel_exec() { # scope test CA trust and loopback proxy bypass to these commands
+    MSYS_NO_PATHCONV=1 docker exec -w /work \
+        -e SSL_CERT_FILE=/tmp/qtest-phase59/ca.pem -e CURL_CA_BUNDLE=/tmp/qtest-phase59/ca.pem \
+        -e NO_PROXY=127.0.0.1,panel.test.example -e no_proxy=127.0.0.1,panel.test.example "$@"
+}
+
 run_panel() { # args... → installer output; caller captures rc
-    MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c \
-        "cd /work && bash install-panel.sh --binary $FAKE_IN --checksum $FAKE_SUM $* 2>&1"
+    panel_exec "$CT2" bash ./install-panel.sh --binary "$FAKE_IN" --checksum "$FAKE_SUM" "$@" 2>&1
 }
 
 echo "== 12. nginx-only: a domain-less install is refused before any change =="
-MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh success >/dev/null 2>&1
+setup_phase59 success
 out="$(run_panel --password testpw1234)" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "nginx-only: a domain is required"; then
     ok "domain-less install refused with the nginx-only message"
@@ -199,10 +209,10 @@ else
 fi
 
 echo "== 13. phase59: --domain + certbot SUCCESS (stock default site present → catchall skipped) =="
-MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh success >/dev/null 2>&1
+setup_phase59 success
 out="$(run_panel --password testpw1234 --domain panel.test.example)" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && echo "$out" | grep -q "certificate issued for panel.test.example"; then
-    ok "domain install exits 0, certificate issued"
+if [ "$rc" -eq 0 ] && grep -qF 'VERIFY: OK' <<< "$out"; then
+    ok "domain install exits 0 and passes local verification"
 else
     bad "domain success install (rc=$rc): $(echo "$out" | tail -8)"
 fi
@@ -260,21 +270,27 @@ if docker exec "$CT2" bash -c \
 else
     bad "trusted-proxy drop-in or nginx -t failed"
 fi
-code80="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" curl -s -m 10 -o /dev/null -w '%{http_code}' -H 'Host: panel.test.example' http://127.0.0.1/anything || true)"
-code443="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" curl -sk -m 10 -o /dev/null -w '%{http_code}' --resolve panel.test.example:443:127.0.0.1 https://panel.test.example/ || true)"
+code80="$(panel_exec "$CT2" curl -s -m 10 -o /dev/null -w '%{http_code}' -H 'Host: panel.test.example' http://127.0.0.1/anything || true)"
+base_path="$(panel_exec "$CT2" python3 -I -c \
+    'import json; print(json.load(open("/etc/quantum-panel/panel.json"))["base_path"].strip("/"))' 2>/dev/null || true)"
+code443=""
+if [ -n "$base_path" ]; then
+    code443="$(panel_exec "$CT2" curl -sS -m 10 -o /dev/null -w '%{http_code}' \
+        --resolve panel.test.example:443:127.0.0.1 "https://panel.test.example/$base_path/" || true)"
+fi
 if [ "$code80" = "301" ]; then
     ok "live nginx :80 → 301 https (Host-based)"
 else
     bad "live :80 redirect got code=$code80"
 fi
-if [ "$code443" = "502" ]; then
-    ok "live nginx :443 serves the SNI vhost and proxies to 127.0.0.1:7777 (502: the stand-in listener closes — path proven)"
+if [ "$code443" = "200" ]; then
+    ok "live nginx :443 validates TLS and proxies the configured login path (HTTP 200)"
 else
-    bad "live :443 proxy got code=$code443"
+    bad "live :443 login path or TLS failed (HTTP ${code443:-none})"
 fi
 
 echo "== 14. --domain + certbot FAILURE → closed on loopback, phase-1 vhost kept =="
-MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh fail >/dev/null 2>&1
+setup_phase59 fail
 out="$(run_panel --password testpw1234 --domain panel.test.example)" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "Mock certbot: simulated ACME failure" \
    && echo "$out" | grep -q "no certificate issued"; then
@@ -294,10 +310,8 @@ else
 fi
 
 echo "== 15. --domain + certbot ABSENT (apt stub fails) → fatal, panel closed =="
-MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh absent >/dev/null 2>&1
-MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c 'mkdir -p /tmp/apt-stub && printf "#!/bin/bash\nexit 100\n" > /tmp/apt-stub/apt-get && chmod 755 /tmp/apt-stub/apt-get' >/dev/null 2>&1
-out="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c \
-    "cd /work && PATH=/tmp/apt-stub:\$PATH bash install-panel.sh --binary $FAKE_IN --checksum $FAKE_SUM --domain panel.test.example --password testpw1234 2>&1")" && rc=0 || rc=$?
+setup_phase59 absent
+out="$(run_panel --password testpw1234 --domain panel.test.example)" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "certbot is required"; then
     ok "absent certbot is fatal with a clear message"
 else
@@ -311,7 +325,7 @@ else
 fi
 
 echo "== 16. phase59: no other default_server → catchall deployed; re-run idempotent =="
-MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh success >/dev/null 2>&1
+setup_phase59 success
 MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c 'rm -f /etc/nginx/sites-enabled/default' >/dev/null 2>&1
 run_panel --password testpw1234 --domain panel.test.example >/dev/null 2>&1 || true
 if docker exec "$CT2" bash -c \
@@ -320,18 +334,18 @@ if docker exec "$CT2" bash -c \
 else
     bad "catchall not deployed on a clean nginx"
 fi
-SUM1="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" sha256sum /etc/nginx/sites-available/quantum-panel.conf 2>/dev/null | awk '{print $1}' || true)"
+SUM1="$(panel_exec "$CT2" sha256sum /etc/nginx/sites-available/quantum-panel.conf /etc/letsencrypt/live/panel.test.example/fullchain.pem 2>/dev/null)" || SUM1=""
 out="$(run_panel --password testpw1234 --domain panel.test.example)" && rc=0 || rc=$?
-SUM2="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" sha256sum /etc/nginx/sites-available/quantum-panel.conf 2>/dev/null | awk '{print $1}' || true)"
-if [ "$rc" -eq 0 ] && [ "$SUM1" = "$SUM2" ] \
+SUM2="$(panel_exec "$CT2" sha256sum /etc/nginx/sites-available/quantum-panel.conf /etc/letsencrypt/live/panel.test.example/fullchain.pem 2>/dev/null)" || SUM2=""
+if [ "$rc" -eq 0 ] && [ -n "$SUM1" ] && [ "$SUM1" = "$SUM2" ] \
    && [ "$(MSYS_NO_PATHCONV=1 docker exec "$CT2" ls /etc/systemd/system/quantum-panel.service.d/ | wc -l)" = "1" ]; then
-    ok "domain re-run idempotent: vhost byte-identical, exactly one drop-in"
+    ok "domain re-run reuses certificate; vhost unchanged and exactly one drop-in"
 else
-    bad "domain re-run (rc=$rc, vhost stable: $([ "$SUM1" = "$SUM2" ] && echo yes || echo NO))"
+    bad "domain re-run (rc=$rc, vhost and certificate stable: $([ "$SUM1" = "$SUM2" ] && echo yes || echo NO))"
 fi
 
 echo "== 17. phase59: --uninstall = FULL removal; Let's Encrypt SSL kept by default =="
-out="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c 'cd /work && bash install-panel.sh --uninstall 2>&1')" && rc=0 || rc=$?
+out="$(panel_exec "$CT2" bash ./install-panel.sh --uninstall 2>&1)" && rc=0 || rc=$?
 if [ "$rc" -eq 0 ]; then
     ok "uninstall exits 0"
 else
@@ -374,25 +388,69 @@ else
     bad "SSL-keep notice missing"
 fi
 
-echo "== 17b. phase59: --purge-ssl deletes the Let's Encrypt lineage too =="
+echo "== 17b. phase59: --purge-ssl deletes the owned lineage through certbot =="
 run_panel --password testpw1234 --domain panel.test.example >/dev/null 2>&1 || true
-out="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c 'cd /work && bash install-panel.sh --uninstall --purge-ssl 2>&1')" && rc=0 || rc=$?
+out="$(panel_exec "$CT2" bash ./install-panel.sh --uninstall --purge-ssl 2>&1)" && rc=0 || rc=$?
 if [ "$rc" -eq 0 ] && docker exec "$CT2" bash -c '
     [ ! -e /etc/letsencrypt/live/panel.test.example ] &&
     [ ! -e /etc/letsencrypt/archive/panel.test.example ] &&
     [ ! -f /etc/letsencrypt/renewal/panel.test.example.conf ] &&
+    grep -qx panel.test.example /tmp/qtest-phase59/certbot-delete &&
     grep -q keep-me /etc/quantum-test-foreign/marker'; then
-    ok "--purge-ssl removed live/archive/renewal; foreign marker still alive"
+    ok "--purge-ssl called certbot delete; foreign marker still alive"
 else
     bad "--purge-ssl path (rc=$rc): $(echo "$out" | tail -3)"
 fi
+
+echo "== 17c. phase59: reinstall; quantum console + stored installer =="
+setup_phase59 success
+run_panel --password testpw1234 --domain panel.test.example >/dev/null 2>&1 || true
+out="$(docker exec "$CT2" bash -c '/usr/local/bin/quantum version 2>&1; test -x /etc/quantum-panel/install-panel.sh && echo STORED-OK' 2>&1)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && echo "$out" | grep -q "^quantum v" && echo "$out" | grep -q "STORED-OK"; then
+    ok "quantum console installed (+ stored installer for offline uninstall/rerun)"
+else
+    bad "quantum console (rc=$rc): $(echo "$out" | tail -3)"
+fi
+
+run_uninstall_menu() {
+    printf '2\n%s\n' "$1" | panel_exec -i -e QUANTUM_FORCE_MENU=1 "$CT2" bash ./install-panel.sh 2>&1
+}
+
+echo "== 17d. phase59 menu: choice 2 prompts for the owned cert; Enter keeps it =="
+out="$(run_uninstall_menu '')" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF 'delete the SSL certificate too' <<< "$out" \
+   && grep -qF 'uninstall complete' <<< "$out" && docker exec "$CT2" bash -c '
+    [ ! -e /usr/local/bin/quantum-panel ] &&
+    [ -s /etc/letsencrypt/live/panel.test.example/fullchain.pem ] &&
+    [ ! -e /tmp/qtest-phase59/certbot-delete ]'; then
+    ok "menu choice 2 (default answer) uninstalls and keeps the owned lineage"
+else
+    bad "menu default-SSL uninstall (rc=$rc): $(echo "$out" | tail -3)"
+fi
+
+echo "== 17e. phase59 menu: choice 2 + y deletes the owned cert through certbot =="
+run_panel --password testpw1234 --domain panel.test.example >/dev/null 2>&1 || true
+out="$(run_uninstall_menu y)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF 'delete the SSL certificate too' <<< "$out" \
+   && grep -qF 'uninstall complete' <<< "$out" && docker exec "$CT2" bash -c '
+    [ ! -e /usr/local/bin/quantum-panel ] &&
+    [ ! -e /etc/letsencrypt/live/panel.test.example ] &&
+    grep -qx panel.test.example /tmp/qtest-phase59/certbot-delete'; then
+    ok "menu choice 2 (ssl=y) uninstalls and calls certbot delete"
+else
+    bad "menu-driven SSL purge (rc=$rc): $(echo "$out" | tail -3)"
+fi
 fi # end phase59 container branch
 
-# ---- phase59b: interactive menu front-end (flag-less, TTY-gated) ----
-# The menu opens ONLY when NO argument was passed. Input comes from stdin
-# only when it is a TTY, from /dev/tty otherwise; QUANTUM_FORCE_MENU=1 lets
-# tests drive it from piped stdin. A flag-less run without any TTY defaults
-# to the quick install; ANY flag skips the menu entirely (flags win).
+# ---- phase59b: interactive menu front-end (TTY-gated) ----
+# No arguments or explicit --menu can open the menu; other flags skip it.
+# QUANTUM_FORCE_MENU=1 lets tests use piped stdin instead of a terminal.
+# A flag-less run without any TTY still defaults to the quick install.
+
+run_unprivileged_menu() {
+    MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 -e QUANTUM_FORCE_MENU=1 -w /work \
+        "$CT" bash ./install-panel.sh "$@" 2>&1
+}
 
 echo "== 18. menu: non-TTY flag-less → quick-install default (menu skipped) =="
 out="$(docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh' 2>&1)" && rc=0 || rc=$?
@@ -403,20 +461,23 @@ else
     bad "non-TTY default (rc=$rc): $(echo "$out" | tail -3)"
 fi
 
-echo "== 19. menu: FORCE_MENU + piped answers → domain mode driven =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '1\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && echo "$out" | grep -qF "Quantum Tunnel System" \
-   && echo "$out" | grep -q "domain mode selected — panel.example.com" \
-   && echo "$out" | grep -q "run as root"; then
-    ok "FORCE_MENU + piped '1 / domain / y' drives the menu into domain mode"
+echo "== 19. menu: FORCE_MENU + piped answers → isolated install returns on failure =="
+out="$(printf '1\npanel.test.example\n0\n' | run_unprivileged_menu)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF 'Quantum Tunnel System' <<< "$out" \
+   && grep -qF 'domain mode selected — panel.test.example' <<< "$out" \
+   && grep -qF 'run as root' <<< "$out" \
+   && grep -qF 'returning to the menu in 3 seconds' <<< "$out" \
+   && grep -qF 'menu: exit' <<< "$out"; then
+    ok "FORCE_MENU selects the local domain, reports the install failure and returns for [0]"
 else
     bad "FORCE_MENU domain drive (rc=$rc): $(echo "$out" | tail -5)"
 fi
 
 echo "== 20. menu: invalid FQDN → re-prompt, then accepted =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '1\nNOT_A_DOMAIN\npanel.example.com\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && echo "$out" | grep -q "not a valid FQDN" \
-   && echo "$out" | grep -q "domain mode selected — panel.example.com"; then
+out="$(printf '1\nNOT_A_DOMAIN\npanel.test.example\n0\n' | run_unprivileged_menu)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF 'valid FQDN' <<< "$out" \
+   && grep -qF 'domain mode selected — panel.test.example' <<< "$out" \
+   && grep -qF 'menu: exit' <<< "$out"; then
     ok "invalid domain re-prompted (same FQDN rule as --domain), valid one accepted"
 else
     bad "invalid-FQDN re-prompt (rc=$rc): $(echo "$out" | tail -5)"
@@ -432,29 +493,22 @@ else
     bad "flag skip (rc=$rc): $(echo "$out" | tail -3)"
 fi
 
-echo "== 22. menu: choice 2 dispatches the real uninstall flow (root) =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -i "$CT" bash -c "cd /work && printf '2\ny\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && echo "$out" | grep -qF "Quantum Tunnel System" \
-   && echo "$out" | grep -q "uninstall complete" && echo "$out" | grep -q "Let's Encrypt SSL: DELETE"; then
-    ok "menu choice 2 (ssl=y) runs the real uninstall to completion"
+echo "== 22. menu: choices 2–7 shown but disabled without a panel binary =="
+out="$(printf '%s\n' {2..7} 0 | run_unprivileged_menu)" && rc=0 || rc=$?
+disabled="$(awk '$1 ~ /^\[[2-7]\]$/ && $NF == "(unavailable)" { print $1 }' <<< "$out" | sort -u | tr -d '\n')"
+if [ "$rc" -eq 0 ] && [ "$disabled" = '[2][3][4][5][6][7]' ] \
+   && [ "$(grep -cF 'this action is unavailable' <<< "$out")" -eq 6 ] \
+   && grep -qF 'menu: exit' <<< "$out"; then
+    ok "all six panel-only choices are listed and refused; [0] exits"
 else
-    bad "menu-driven uninstall (rc=$rc): $(echo "$out" | tail -3)"
-fi
-
-echo "== 22b. menu: choice 2 with empty answer → SSL kept (default N) =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -i "$CT" bash -c "cd /work && printf '2\n\n' | QUANTUM_FORCE_MENU=1 bash install-panel.sh 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && echo "$out" | grep -q "uninstall complete" && echo "$out" | grep -q "SSL KEPT"; then
-    ok "menu choice 2 (default answer) keeps SSL and completes the full removal"
-else
-    bad "menu default-SSL uninstall (rc=$rc): $(echo "$out" | tail -3)"
+    bad "menu unavailable choices (rc=$rc, choices=$disabled)"
 fi
 
 echo "== 23. menu: --menu + wrapper plumbing flags (--binary/--checksum) opens the menu =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 "$CT" bash -c "cd /work && printf '1
-panel.example.com
-y
-' | QUANTUM_FORCE_MENU=1 bash install-panel.sh --binary /work/nope --checksum abcd --menu 2>&1")" && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && echo "$out" | grep -qF "Quantum Tunnel System"    && echo "$out" | grep -q "domain mode selected — panel.example.com"    && echo "$out" | grep -q "run as root"; then
+out="$(printf '1\npanel.test.example\n0\n' | run_unprivileged_menu --binary /work/nope --checksum abcd --menu)" && rc=0 || rc=$?
+if [ "$rc" -eq 0 ] && grep -qF 'Quantum Tunnel System' <<< "$out" \
+   && grep -qF 'domain mode selected — panel.test.example' <<< "$out" \
+   && grep -qF 'run as root' <<< "$out" && grep -qF 'menu: exit' <<< "$out"; then
     ok "--menu overrides the plumbing flags: the one-liner path gets the menu"
 else
     bad "--menu with plumbing flags (rc=$rc): $(echo "$out" | tail -5)"
@@ -466,18 +520,6 @@ if [ "$rc" -ne 0 ] && echo "$out" | grep -q "run as root"    && ! echo "$out" | 
     ok "plumbing flags alone keep the deterministic skip (no menu, no hint)"
 else
     bad "plumbing-flag skip (rc=$rc): $(echo "$out" | tail -3)"
-fi
-
-echo "== 25. quantum console: installed + stored installer + version =="
-# CT2 was fully uninstalled in 17/17b — reinstall so the console + the stored
-# installer copy exist again (this is exactly the state a fresh install leaves)
-MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh success >/dev/null 2>&1
-run_panel --password testpw1234 --domain panel.test.example >/dev/null 2>&1 || true
-out="$(docker exec "$CT2" bash -c '/usr/local/bin/quantum version 2>&1; test -x /etc/quantum-panel/install-panel.sh && echo STORED-OK' 2>&1)" && rc=0 || rc=$?
-if [ "$rc" -eq 0 ] && echo "$out" | grep -q "^quantum v" && echo "$out" | grep -q "STORED-OK"; then
-    ok "quantum console installed (+ stored installer for offline uninstall/rerun)"
-else
-    bad "quantum console (rc=?): $(echo "$out" | tail -3)"
 fi
 
 echo "== summary: $pass passed, $fail failed =="
