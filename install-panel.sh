@@ -14,18 +14,12 @@
 #      declared port, never a policy change (safe-apply discipline: the
 #      panel port is one allow, SSH stays untouched)
 #   5. verifies: service active, HTTPS answers, login URL printed
-#   6. applies ADDITIVE host hardening ported from the reviewed node suite
-#      (setup.sh v14.2): BBR+fq sysctls with per-key read-back verification
-#      (sysctl -p <file>, never `sysctl --system`), conntrack 524288/131072
-#      (nf_conntrack + tcp_bbr loaded first), socket buffers, systemd fd
-#      limits (DefaultLimitNOFILE/NPROC appended only when absent + unit
-#      LimitNOFILE/LimitNPROC/TasksMax), a 2GB swapfile ONLY on <=2GB RAM
-#      hosts with no swap, fail2ban sshd jail (systemd backend, port=ssh),
-#      unattended-upgrades, irqbalance, and a oneshot quantum-tuner.service
-#      (THP madvise; CAKE only when NO root qdisc exists — never replaces
-#      one; MSS clamp on mangle OUTPUT v4+v6 scoped to the WAN interface —
-#      never INPUT, the xt_TCPMSS hook check rejects it there).
-#   7. (--domain FQDN) puts the panel behind a hardened nginx reverse proxy
+#   6. leaves host tuning alone by default. --with-host-tuning explicitly
+#      opts into the previous installer's host-wide changes for compatibility:
+#      BBR/fq, conntrack, systemd defaults, low-RAM swap, an SSH fail2ban jail,
+#      unattended-upgrades, irqbalance and the boot-time tuner.
+#   7. requires a working FQDN (A/AAAA checked before prerequisites) and
+#      puts the panel behind a hardened nginx reverse proxy
 #      with a real ACME certificate:
 #        - panel.json bind_host=127.0.0.1 → the panel binds loopback only
 #        - /etc/nginx/sites-available/quantum-panel.conf (+ symlink):
@@ -74,8 +68,8 @@
 #     ProtectControlGroups=yes, RestrictAddressFamilies AF_INET/AF_INET6/
 #     AF_UNIX, LockPersonality=yes, RestrictSUIDSGID=yes
 #   - AmbientCapabilities=CAP_NET_BIND_SERVICE ONLY when --port < 1024
-#   - LimitNOFILE=2097152, LimitNPROC=1048576, TasksMax=infinity (the
-#     panel fronts every agent WSS + UI session)
+#   - inherits the service manager's LimitNOFILE (no raised fs.nr_open needed);
+#     LimitNPROC=1048576 and TasksMax=infinity remain service-local
 #
 # Secrets: the admin password is read from a file or generated; it is
 # stored ONLY in the panel's own config (hashed) and, when generated, in
@@ -87,9 +81,11 @@
 #        [--base-path PATH] [--username admin]
 #        (--password-file FILE | --password '...' | [--generate-password])
 #        [--version latest|vX.Y.Z] [--email you@example.com]
-#        [--binary FILE [--checksum SHA256]] [--no-start] [--check] [--yes]
-#        [--uninstall [--purge-ssl]] [--verify-only] [--script-version]
+#        [--binary FILE [--checksum SHA256]] [--check] [--yes]
+#        [--with-host-tuning] [--uninstall [--purge-ssl]] [--verify-only] [--script-version]
+#   bash install-panel.sh --check-external    # run alone on a separate client; URL on stdin
 #   --domain is REQUIRED for an install: the panel is nginx-only now.
+#   --no-start cannot complete an install; use --verify-only to check bytes without installing.
 #   The installer has its OWN version (SCRIPT_VERSION), independent of the panel.
 #   --uninstall removes EVERYTHING Quantum owns (binary, unit, config, data,
 #   nginx vhosts, hardening, swap, user, console). Let's Encrypt SSL certs are
@@ -109,7 +105,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.8"
+SCRIPT_VERSION="v1.7.9"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -158,6 +154,71 @@ step()  { # step "<short label>" — one counted line with the percent
 }
 have()  { command -v "$1" >/dev/null 2>&1; }
 trun()  { timeout --kill-after=5 "$1" "${@:2}" 9>&-; }
+
+panel_login_complete() { # timeout [--curl-status]; body on stdin
+    local seconds="$1"; shift
+    trun "$seconds" python3 -I -c '
+import re
+import sys
+
+limit = 4194304
+if sys.argv[1:] == ["--curl-status"]:
+    # Bound the streamed body even when curl cannot rely on Content-Length.
+    reply = sys.stdin.buffer.read(limit + 1024)
+    fields = reply.rsplit(b"\n", 2)
+    if (len(reply) == limit + 1024 or len(fields) != 3 or fields[2] != b"200"
+            or fields[1].lower().split(b";", 1)[0] != b"text/html"):
+        sys.exit(1)
+    body = fields[0]
+else:
+    body = sys.stdin.buffer.read(limit + 1)
+if len(body) > limit:
+    sys.exit(1)
+form = re.search(rb"<form\b[^>]*\bid=\"loginForm\"[^>]*>.*?</form>", body, re.S)
+sys.exit(not (form and b"type=\"password\"" in form[0]
+              and re.search(rb"</body>\s*</html>\s*\Z", body)))
+' "$@" 2>/dev/null
+}
+
+check_external() (
+    local +x login_url=""
+    local rc=0 bad_input='expected one HTTPS login URL on stdin (domain and path on port 443)'
+    local fqdn='([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+    if [[ -t 0 ]]; then
+        IFS= read -r -s -n 2049 -t 60 -p 'HTTPS login URL (hidden): ' login_url || rc=$?
+        printf '\n' >&2
+        [[ $rc -eq 0 ]] || die "$bad_input"
+    else
+        # Require EOF after one URL, with an optional newline. Reject NUL or overflow.
+        IFS= read -r -d '' -n 2050 -t 5 login_url || rc=$?
+        [[ $rc -eq 1 ]] || die "$bad_input"
+        login_url="${login_url%$'\n'}"
+    fi
+    [[ ${#login_url} -le 2048 && "$login_url" =~ ^https://($fqdn)(:443)?/[A-Za-z0-9._/-]*$ &&
+        ${#BASH_REMATCH[1]} -le 253 ]] || die "$bad_input"
+    have curl && have python3 || die 'curl and python3 are required for the external HTTPS check'
+
+    # Do not persist TLS secrets or put the private URL in any command line.
+    unset SSLKEYLOGFILE
+    if ! printf 'url = "%s"\n' "$login_url" | \
+        trun 15 curl -q --noproxy '*' --proto '=https' --globoff --path-as-is \
+            --connect-timeout 5 --max-time 10 --max-filesize 4194304 --config - \
+            -s -w '\n%{content_type}\n%{http_code}' 2>/dev/null | panel_login_complete 15 --curl-status; then
+        die 'HTTPS login not verified from this client (TLS/transfer error or no complete HTTP 200 Quantum login HTML)'
+    fi
+    info 'HTTPS login verified from this client'
+)
+
+for installer_arg in "$@"; do
+    case "$installer_arg" in
+        --check-external|--check-external=*)
+            set +x
+            [[ $# -eq 1 && "$installer_arg" == --check-external ]] \
+                || die '--check-external must be used alone, with the URL on stdin'
+            check_external
+            exit ;;
+    esac
+done
 
 # A suspended package manager cannot progress. Report the blocker before
 # starting another apt command, but never signal another user's process.
@@ -212,6 +273,7 @@ installer_tmpdir() {
 # it continues from the first unfinished step.
 # ---------------------------------------------------------------------------
 QUANTUM_TMPDIR=""
+NGINX_SNAPSHOT="" NGINX_WAS_ACTIVE=0 NGINX_APPLIED=0 NGINX_NEW_WEBROOT=0
 on_interrupt() {
     printf '\n[quantum] interrupted — no step is left half-written.\n' >&2
     printf '[quantum] re-run the SAME command to continue where this stopped.\n' >&2
@@ -219,6 +281,10 @@ on_interrupt() {
 }
 on_exit() {
     local rc=$?
+    if [[ -n "$NGINX_SNAPSHOT" ]]; then
+        nginx_rollback
+        (( rc != 0 )) || rc=1
+    fi
     if [[ -n "$QUANTUM_TMPDIR" && -d "$QUANTUM_TMPDIR" ]]; then
         rm -rf "$QUANTUM_TMPDIR" 2>/dev/null || true
     fi
@@ -274,18 +340,18 @@ q_backup_file() { # file — timestamped .quantum-bak beside the file; keep 5
     return 0
 }
 
-q_write() { # dest mode — atomic publish from stdin; skipped when identical
-    local dest="$1" mode="${2:-0644}" tmp
-    mkdir -p "$(dirname "$dest")" 2>/dev/null || true
+q_write() { # dest mode [backup=1] — atomic publish from stdin; skipped when identical
+    local dest="$1" mode="${2:-0644}" backup="${3:-1}" tmp
+    mkdir -p "$(dirname "$dest")" || return 1
     tmp="$(mktemp "$(dirname "$dest")/.quantum-new.XXXXXX")" || return 1
     cat > "$tmp" || { rm -f "$tmp"; return 1; }
     if [[ -f "$dest" ]] && cmp -s "$tmp" "$dest"; then
         rm -f "$tmp"
         return 0
     fi
-    chmod "$mode" "$tmp" 2>/dev/null || true
-    q_backup_file "$dest"
-    mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+    chmod "$mode" "$tmp" || { rm -f "$tmp"; return 1; }
+    if [[ "$backup" == 1 ]]; then q_backup_file "$dest"; fi
+    mv -fT -- "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
     return 0
 }
 
@@ -380,7 +446,7 @@ panel_domain_normalize() { # $1 → stdout (normalized); rc 1 = not a plain FQDN
     if [[ ! "$d" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
         return 1
     fi
-    [[ ${#d} -le 253 ]] || return 1
+    [[ ${#d} -le 253 && "${d##*.}" == *[a-z]* ]] || return 1
     printf '%s' "$d"
     return 0
 }
@@ -428,7 +494,9 @@ from ipaddress import ip_address
 import sys
 
 local = {ip_address(ip) for ip in sys.argv[1].split()}
-other = {ip_address(ip).version for ip in sys.argv[2].split() if ip_address(ip) not in local}
+records = [ip_address(ip) for ip in sys.argv[2].split()]
+other = {ip.version for ip in records if ip not in local or ip.is_loopback
+         or getattr(ip, "ipv4_mapped", None) and ip.ipv4_mapped.is_loopback}
 print(" and ".join("A" if family == 4 else "AAAA" for family in sorted(other)))
 ' "$host_ips" "$records" 2>/dev/null)"; then
         warn "DNS: could not compare the A/AAAA records for $domain"
@@ -547,7 +615,8 @@ print_success() {
     [[ -t 1 ]] || return 0
     local g=$'\e[1;92m' c0=$'\e[0m'
     printf '%s  ┌──────────────────────────────────────────────┐%s\n' "$g" "$c0"
-    printf '%s  │   ✔  QUANTUM PANEL IS UP — welcome aboard    │%s\n' "$g" "$c0"
+    printf '%s  │  %-43s │%s\n' "$g" 'On-server HTTPS verified' "$c0"
+    printf '%s  │  %-43s │%s\n' "$g" 'Public ingress not tested' "$c0"
     printf '%s  └──────────────────────────────────────────────┘%s\n\n' "$g" "$c0"
 }
 
@@ -579,7 +648,7 @@ PORT="7777" BASE_PATH="" USERNAME="admin"
 PASSWORD="" PASSWORD_FILE="" GENERATE=0
 VERSION="latest" BINARY="" CHECKSUM="" REPLACED_BINARY=0
 UNINSTALL=0 PURGE_SSL=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 TLS_PORT="7443"
-DOMAIN="" EMAIL=""
+DOMAIN="" EMAIL="" WITH_HOST_TUNING=0
 UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
 MENU_REQUESTED=0 MENU_SSL_DOMAIN=""
 PANEL_BASE=""   # the UI base path the PANEL actually assigned (panel.json)
@@ -603,6 +672,7 @@ while [[ $# -gt 0 ]]; do
         --email)          EMAIL="${2:-}"; shift 2;;
         --menu)           MENU_REQUESTED=1; shift;;
         --no-start)       NO_START=1; shift;;
+        --with-host-tuning) WITH_HOST_TUNING=1; shift;;
         --check)          CHECK_ONLY=1; shift;;
         --verify-only)    VERIFY_ONLY=1; shift;;
         --script-version) printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0;;
@@ -766,8 +836,7 @@ write_unit() {
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE"
     local tmp; tmp="$(mktemp -t quantum-panel-unit.XXXXXX)" \
         || die "cannot create a temp file for the systemd unit (disk full?)"
-    trap 'rm -f "$tmp"' RETURN
-    cat > "$tmp" <<UNIT
+    if ! cat > "$tmp" <<UNIT
 # managed by install-panel.sh (phase59/installer-v2) — edits belong in the installer
 [Unit]
 Description=Quantum panel (management only — never in the data path)
@@ -782,7 +851,7 @@ Environment=GRE_PANEL_DIR=${PANEL_DIR}
 ExecStart=${BIN}
 Restart=on-failure
 RestartSec=5
-LimitNOFILE=2097152
+# Inherit LimitNOFILE rather than requiring a raised host fs.nr_open.
 LimitNPROC=1048576
 TasksMax=infinity
 
@@ -795,7 +864,7 @@ ReadWritePaths=${PANEL_DIR} ${STATE_DIR}
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-# AF_NETLINK is REQUIRED: the panel shells out to `ip`, which opens a netlink
+# AF_NETLINK is REQUIRED: the panel shells out to ip, which opens a netlink
 # socket. Without it every call dies with "Cannot open netlink socket: Address
 # family not supported by protocol" (field report 2026-12-02 — the panel log
 # was flooded with it and the network views were empty). Netlink here is
@@ -811,16 +880,21 @@ ${caps}
 [Install]
 WantedBy=multi-user.target
 UNIT
+    then
+        rm -f "$tmp"
+        die 'could not render the panel systemd unit'
+    fi
     if [[ -f "$UNIT" ]] && cmp -s "$tmp" "$UNIT"; then
         vlog "systemd unit already up to date"
     else
         [[ -f "$UNIT" ]] && cp -a "$UNIT" "${UNIT}.bak"
-        install -m 0644 "$tmp" "$UNIT" || die "could not write $UNIT"
+        install -m 0644 "$tmp" "$UNIT" || { rm -f "$tmp"; die "could not write $UNIT"; }
         trun 15 systemctl daemon-reload \
             || warn "systemctl daemon-reload failed — the unit may not be picked up"
         UNIT_CHANGED=1
-        vlog "wrote hardened unit $UNIT (sandbox: strict, LimitNOFILE=2097152)"
+        vlog "wrote hardened unit $UNIT (sandbox: strict)"
     fi
+    rm -f "$tmp"
 }
 
 # ---------------------------------------------------------------------------
@@ -1287,14 +1361,212 @@ SYS
 # Domain mode: nginx reverse proxy + ACME certificate (additive-only)
 # ---------------------------------------------------------------------------
 nginx_test_config() {
-    have nginx || return 1
-    local out rc
-    out="$(trun 30 nginx -t 2>&1)" && rc=0 || rc=$?
-    if [[ $rc -ne 0 ]]; then
-        while IFS= read -r l; do warn "nginx -t: $l"; done <<< "$out"
-        return 1
+    local out
+    out="$(trun 30 nginx -t 2>&1)" || return 1
+    # nginx may exit 0 while ignoring a duplicate server_name.
+    [[ "$out" != *"conflicting server name \"$DOMAIN\""* ]]
+}
+
+nginx_require_owned_file() { # path, marker, number of lines (or all)
+    local path="$1" marker="$2" lines="${3:-1}" actual
+    [[ -e "$path" || -L "$path" ]] || return 0
+    [[ -f "$path" && ! -L "$path" ]] || die "refusing to replace unowned path: ${path##*/}"
+    if [[ "$lines" == all ]]; then actual="$(cat -- "$path")"
+    else actual="$(head -n "$lines" -- "$path")"; fi
+    [[ "$actual" == "$marker" ]] || die "refusing to replace unowned file: ${path##*/}"
+}
+
+nginx_require_owned_link() { # link, intended target (accept existing relative links)
+    local link="$1" target="$2" actual expected
+    [[ -e "$link" || -L "$link" ]] || return 0
+    if ! [[ -L "$link" ]] || ! actual="$(readlink -f -- "$link")" \
+        || ! expected="$(readlink -f -- "$target")" || [[ "$actual" != "$expected" ]]; then
+        die "refusing to replace unowned enabled path: ${link##*/}"
+    fi
+}
+
+nginx_preflight() {
+    if ! have nginx; then
+        apt_install --no-install-recommends nginx || die 'nginx is required; could not install it'
+    fi
+    have nginx || die 'nginx is required; install it before retrying'
+    local dir dump disposition
+    for dir in "${NGINX_SITE%/*}" "${NGINX_ENABLED%/*}" "${NGINX_MAP%/*}"; do
+        [[ -d "$dir" && ! -L "$dir" ]] || die 'unsupported nginx layout: expected Debian/Ubuntu site and map directories'
+    done
+
+    nginx_require_owned_file "$NGINX_SITE" "# $NGINX_SITE — written by install-panel.sh"
+    nginx_require_owned_link "$NGINX_ENABLED" "$NGINX_SITE"
+    nginx_require_owned_file "$CATCHALL_SITE" "# $CATCHALL_SITE — written by
+# install-panel.sh. Deployed ONLY when no other config declares" 2
+    nginx_require_owned_link "$CATCHALL_ENABLED" "$CATCHALL_SITE"
+    nginx_require_owned_file "$NGINX_MAP" '# quantum-panel: Connection header for WebSocket/SSE proxying (http context)'
+    nginx_require_owned_file "$RENEW_HOOK" '#!/bin/sh
+# quantum-panel: reload (never restart) nginx after a certificate renewal' 2
+    nginx_require_owned_file "$TRUSTED_PROXY_DROPIN" '[Service]
+Environment=TRUSTED_PROXY_IPS=127.0.0.1' all
+    for dir in "$ACME_WEBROOT" "${RENEW_HOOK%/*}" "${TRUSTED_PROXY_DROPIN%/*}"; do
+        [[ ! -L "$dir" && ( ! -e "$dir" || -d "$dir" ) ]] || die 'refusing to use an unowned webroot or drop-in directory'
+    done
+
+    # Read the validated effective configuration, including foreign includes.
+    # Never echo the dump: unrelated sites may contain private config values.
+    dump="$(trun 30 nginx -T 2>/dev/null)" \
+        || die 'nginx -T failed before panel installation; check the existing nginx configuration'
+    disposition="$(trun 10 python3 -I /dev/fd/3 "$DOMAIN" "$NGINX_ENABLED" "$NGINX_MAP" "$CATCHALL_ENABLED" \
+        3<<'PY' <<< "$dump"
+import fnmatch
+import os.path
+import re
+import sys
+
+domain, site, mapping, catchall = sys.argv[1:]
+files = re.split(r"^# configuration file (.+):[ \t]*$", sys.stdin.read(), flags=re.M)
+if len(files) < 3:
+    sys.exit(1)
+main = os.path.normpath(files[1])
+# Consume quoted/escaped arguments and comments before recognizing delimiters.
+# ngx_conf has already validated the grammar; only these directives matter here.
+token = re.compile(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[;{}]|(?:\\.|\$\{[^}\s]+\}|[^\s;{}\\])+""")
+includes = []
+foreign_default = False
+for path, content in zip(files[1::2], files[2::2]):
+    path = os.path.normpath(path)
+    if path in (site, catchall):
+        continue  # the two links and their source files passed the ownership checks
+    scopes, words = [], []
+    for part in token.findall(content):
+        if part.startswith("#"):
+            continue
+        if part == ";":
+            if words[:1] == ["server_name"]:
+                if any(name.lower().rstrip(".") == domain for name in words[1:]):
+                    print("conflict")
+                    sys.exit(0)
+            elif words[:1] == ["listen"] and {"default", "default_server"}.intersection(words[2:]):
+                foreign_default = True
+            elif path == main and scopes == ["http"] and words[:1] == ["include"] and len(words) == 2:
+                includes.append(os.path.normpath(os.path.join(os.path.dirname(main), words[1])))
+            words.clear()
+        elif part == "{":
+            scopes.append(words[0] if words else "")
+            words.clear()
+        elif part == "}":
+            if scopes:
+                scopes.pop()
+            words.clear()
+        else:
+            words.append(part[1:-1] if part[0] in "\"'" else part)
+
+def included(path):
+    # Nginx uses glob(3): a wildcard matches within a path component only.
+    return any(len(p.split("/")) == len(path.split("/")) and
+               all(fnmatch.fnmatchcase(x, y) for x, y in zip(path.split("/"), p.split("/")))
+               for p in includes)
+
+if not included(site) or not included(mapping):
+    print("layout")
+else:
+    print("catchall" if included(catchall) and not foreign_default else "normal")
+PY
+    )" || die 'could not inspect effective nginx configuration'
+    case "$disposition" in
+        conflict) die 'a foreign nginx server_name already claims this exact FQDN';;
+        layout) die 'unsupported nginx layout: the main http block must include the panel site and map';;
+        catchall) NGINX_ADD_CATCHALL=1;;
+        normal) NGINX_ADD_CATCHALL=0;;
+        *) die 'could not determine the nginx layout';;
+    esac
+
+    local -a missing=()
+    have curl || missing+=(curl)
+    have openssl || missing+=(openssl)
+    have update-ca-certificates || missing+=(ca-certificates)
+    if (( ${#missing[@]} )); then
+        apt_install --no-install-recommends "${missing[@]}" || die 'TLS runtime prerequisite installation failed'
+    fi
+    have curl && have openssl || die 'curl and openssl are required for verified HTTPS'
+    NGINX_HAVE_CERT=0
+    if panel_ssl_usable "$DOMAIN"; then
+        NGINX_HAVE_CERT=1
+    else
+        local certpath
+        for certpath in "$LE_DIR/live/$DOMAIN" "$LE_DIR/renewal/$DOMAIN.conf"; do
+            if [[ -e "$certpath" || -L "$certpath" ]] && ! panel_owns_renewal "$DOMAIN"; then
+                die 'an existing, unusable certificate is not managed by Quantum — no certificate was overwritten'
+            fi
+        done
+        if ! have certbot; then
+            apt_install --no-install-recommends certbot || die 'certbot is required for certificate issuance'
+        fi
+        have certbot || die 'certbot is required for certificate issuance'
+    fi
+}
+
+nginx_begin() {
+    # Exact file/symlink snapshots (including absence). No persistent backup
+    # files in nginx include directories; the transaction owns the backups.
+    local snap i path
+    NGINX_PATHS=("$NGINX_SITE" "$NGINX_ENABLED" "$NGINX_MAP" "$CATCHALL_SITE" "$CATCHALL_ENABLED"
+                 "$RENEW_HOOK" "$TRUSTED_PROXY_DROPIN")
+    snap="$(mktemp -d "$(installer_tmpdir)/quantum-nginx-snap.XXXXXX")" \
+        || die 'cannot create the nginx rollback snapshot'
+    for i in "${!NGINX_PATHS[@]}"; do
+        path="${NGINX_PATHS[$i]}"
+        if [[ -e "$path" || -L "$path" ]]; then
+            cp -a -- "$path" "$snap/$i" || { rm -rf -- "$snap"; die 'cannot snapshot managed nginx paths'; }
+        fi
+    done
+    NGINX_SNAPSHOT="$snap"
+    if trun 15 systemctl is-active --quiet nginx; then NGINX_WAS_ACTIVE=1; fi
+}
+
+nginx_rollback() {
+    local i path saved stage failed=0
+    for i in "${!NGINX_PATHS[@]}"; do
+        path="${NGINX_PATHS[$i]}" saved="$NGINX_SNAPSHOT/$i"
+        if [[ -e "$saved" || -L "$saved" ]]; then
+            if stage="$(mktemp -d "${path%/*}/.quantum-restore.XXXXXX")"; then
+                { cp -aT -- "$saved" "$stage/original" && mv -fT -- "$stage/original" "$path"; } || failed=1
+                rm -rf -- "$stage" || true
+            else
+                failed=1
+            fi
+        else
+            rm -f -- "$path" || failed=1
+        fi
+    done
+    if [[ $NGINX_NEW_WEBROOT -eq 1 ]]; then rmdir -- "$ACME_WEBROOT" 2>/dev/null || true; fi
+    if [[ $DROPIN_CHANGED -eq 1 ]]; then
+        trun 15 systemctl daemon-reload >/dev/null 2>&1 || warn 'systemd could not reread the restored proxy drop-in'
+    fi
+    if [[ $failed -eq 0 ]]; then
+        warn 'restored the previous managed nginx files and links'
+        rm -rf -- "$NGINX_SNAPSHOT" || true
+    else
+        warn "could not fully restore the managed paths; snapshot kept at $NGINX_SNAPSHOT"
+    fi
+    if [[ $NGINX_APPLIED -eq 1 ]]; then
+        if [[ $NGINX_WAS_ACTIVE -eq 1 ]]; then
+            if [[ $failed -eq 0 ]]; then
+                nginx_test_config && trun 15 systemctl reload nginx >/dev/null 2>&1 \
+                    || warn 'nginx could not reload the restored configuration; check it before retrying'
+            fi
+        else
+            trun 30 systemctl stop nginx >/dev/null 2>&1 || warn 'could not stop nginx after the failed install'
+        fi
     fi
     return 0
+}
+
+nginx_apply() {
+    nginx_test_config || die 'nginx -t failed or reported an exact server name conflict; check the configuration'
+    NGINX_APPLIED=1
+    if trun 15 systemctl is-active --quiet nginx; then
+        trun 15 systemctl reload nginx >/dev/null 2>&1 || die 'systemctl reload nginx failed'
+    else
+        trun 30 systemctl start nginx >/dev/null 2>&1 || die 'systemctl start nginx failed'
+    fi
 }
 
 emit_vhost() { # $1 = phase: 1 = port-80 ONLY (no cert yet — no 443 block at
@@ -1402,7 +1674,7 @@ server {
         proxy_set_header X-Forwarded-Host $host;
         # WebSocket Upgrade for the terminal + realtime telemetry
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Connection $quantum_panel_connection_upgrade;
     }
 }
 NGX443
@@ -1438,206 +1710,59 @@ CAT
 }
 
 domain_step() {
-    local have_cert=0
-    if panel_ssl_usable "$DOMAIN"; then
-        have_cert=1
-    elif [[ -e "$LE_DIR/live/$DOMAIN" || -e "$LE_DIR/renewal/$DOMAIN.conf" ]] && ! panel_owns_renewal "$DOMAIN"; then
-        die 'an existing, unusable certificate is not managed by Quantum — no certificate was overwritten'
+    nginx_begin
+    if [[ ! -d "$ACME_WEBROOT" ]]; then
+        NGINX_NEW_WEBROOT=1
+        install -d -m 0755 "$ACME_WEBROOT" || die 'could not create the ACME webroot'
     fi
-    # ---------------- pre-flight: nothing in nginx has been changed yet ----------------
-    if ! have nginx; then
-        vlog "nginx missing — installing (apt-get)"
-        apt_install nginx || true
-    fi
-    if ! have nginx; then
-        die "nginx is required (nginx-only install) and apt could not provide it.
-  Install it first and re-run the same command:
-    sudo apt-get install -y nginx
-  Nothing was changed on this host."
-    fi
-    if ! grep -qs 'include /etc/nginx/sites-enabled' /etc/nginx/nginx.conf; then
-        warn "this nginx.conf does not include /etc/nginx/sites-enabled — the vhost below may never load (non-Debian layout?)"
-    fi
-
-    # The vhost map ($connection_upgrade) lives in the http context. It is
-    # ours by name and nginx -t gates it like every other change.
-    q_write "$NGINX_MAP" 0644 <<'NGXMAP'
+    q_write "$NGINX_MAP" 0644 0 <<'NGXMAP'
 # quantum-panel: Connection header for WebSocket/SSE proxying (http context)
-map $http_upgrade $connection_upgrade {
+map $http_upgrade $quantum_panel_connection_upgrade {
     default upgrade;
     ''      close;
 }
 NGXMAP
 
-    # open 80/443 BEFORE certbot: with an active ufw, HTTP-01 would otherwise
-    # be blocked and issuance failed at the last step (the 2026-11-30 field
-    # bug: the firewall step ran after the certificate step).
-    fw_allow_tag "80/tcp" "quantum:installer:panel-http"
-    fw_allow_tag "443/tcp" "quantum:installer:panel-https"
-
-    # snapshot OUR OWN nginx files (never anyone else's) for the rollback path
-    local snap; snap="$(mktemp -d -t quantum-nginx-snap.XXXXXX)" \
-        || die "cannot create the nginx rollback snapshot (disk full?) — nothing was changed"
-    local had_vhost=0 had_catch=0
-    if [[ -e "$NGINX_SITE" ]]; then had_vhost=1; cp -a "$NGINX_SITE" "$snap/vhost"; fi
-    if [[ -e "$CATCHALL_SITE" ]]; then had_catch=1; cp -a "$CATCHALL_SITE" "$snap/catchall"; fi
-
-    # ---------------- webroot + vhost (phase 1 or full) + symlink ----------------
-    mkdir -p "$ACME_WEBROOT" /etc/nginx/sites-available /etc/nginx/sites-enabled
-    chown www-data:www-data "$ACME_WEBROOT" 2>/dev/null || true
-    chmod 755 "$ACME_WEBROOT" 2>/dev/null || true
-
-    if [[ $have_cert -eq 1 ]]; then
-        emit_vhost 2 | q_write "$NGINX_SITE" 0644 || die "could not write $NGINX_SITE"
-    else
-        emit_vhost 1 | q_write "$NGINX_SITE" 0644 || die "could not write $NGINX_SITE"
-    fi
-    ln -sfn "$NGINX_SITE" "$NGINX_ENABLED"
-
-    # catch-all: ONLY when no other config declares default_server (checked
-    # first — the stock Debian site declares one, and duplicates are fatal).
-    # NOTE the capital -R: sites-enabled/ entries are SYMLINKS and plain -r
-    # would never see through them (found live in the container test: the
-    # catchall collided with the stock default site and nginx -t caught it).
-    if grep -Rls 'default_server' /etc/nginx/sites-enabled/ /etc/nginx/conf.d/ 2>/dev/null \
-        | grep -v 'quantum-panel' >/dev/null 2>&1; then
-        vlog "catch-all skipped: another config already declares default_server (additive-only)"
-    else
-        emit_catchall | q_write "$CATCHALL_SITE" 0644 || die "could not write $CATCHALL_SITE"
-        ln -sfn "$CATCHALL_SITE" "$CATCHALL_ENABLED"
-        vlog "catch-all deployed (unknown Host → 444, unknown SNI → ssl_reject_handshake)"
+    if [[ ! -L "$NGINX_ENABLED" ]]; then ln -sT -- "$NGINX_SITE" "$NGINX_ENABLED"; fi
+    if [[ $NGINX_ADD_CATCHALL -eq 1 ]]; then
+        emit_catchall | q_write "$CATCHALL_SITE" 0644 0 || die 'could not write the managed nginx catch-all'
+        if [[ ! -L "$CATCHALL_ENABLED" ]]; then ln -sT -- "$CATCHALL_SITE" "$CATCHALL_ENABLED"; fi
     fi
 
-    # ---------------- nginx -t gate + rollback ----------------
-    if ! nginx_test_config; then
-        warn "nginx -t FAILED — restoring OUR files; your pre-existing nginx config is left intact"
-        if [[ $had_vhost -eq 1 ]]; then
-            cp -a "$snap/vhost" "$NGINX_SITE"
-            ln -sfn "$NGINX_SITE" "$NGINX_ENABLED"
-        else
-            rm -f "$NGINX_SITE" "$NGINX_ENABLED"
-        fi
-        if [[ $had_catch -eq 1 ]]; then
-            cp -a "$snap/catchall" "$CATCHALL_SITE"
-            ln -sfn "$CATCHALL_SITE" "$CATCHALL_ENABLED"
-        else
-            rm -f "$CATCHALL_SITE" "$CATCHALL_ENABLED"
-        fi
-        nginx_test_config || warn "nginx -t STILL fails after rollback — the conflict is OUTSIDE this installer's files (check: nginx -t; ls -l /etc/nginx/sites-enabled/)"
-        rm -rf "$snap"
-        die "domain mode aborted: the nginx configuration does not validate; nothing is served from our side"
-    fi
-
-    # ---------------- start-or-reload (NEVER restart a running nginx) --------
-    trun 15 systemctl enable nginx >/dev/null 2>&1 || true
-    if trun 15 systemctl is-active --quiet nginx; then
-        trun 15 systemctl reload nginx >/dev/null 2>&1 \
-            || warn "systemctl reload nginx failed — check: systemctl status nginx; nginx -t"
-    else
-        if ! trun 30 systemctl start nginx; then
-            warn "nginx could not be started — rolling back OUR files"
-            if [[ $had_vhost -eq 1 ]]; then
-                cp -a "$snap/vhost" "$NGINX_SITE"; ln -sfn "$NGINX_SITE" "$NGINX_ENABLED"
-            else
-                rm -f "$NGINX_SITE" "$NGINX_ENABLED"
-            fi
-            if [[ $had_catch -eq 1 ]]; then
-                cp -a "$snap/catchall" "$CATCHALL_SITE"; ln -sfn "$CATCHALL_SITE" "$CATCHALL_ENABLED"
-            else
-                rm -f "$CATCHALL_SITE" "$CATCHALL_ENABLED"
-            fi
-            rm -rf "$snap"
-            die "domain mode aborted: nginx would not start; the pre-existing configuration is restored"
-        fi
-        vlog "nginx started with our vhost"
-    fi
-
-    # ---------------- ACME issuance (fail soft on failure) ----------------
-    if ! have certbot; then
-        vlog "certbot missing — installing (apt-get; NOT the certbot-nginx plugin)"
-        apt_install certbot || true
-    fi
-    if ! have certbot; then
-        rm -rf "$snap"
-        die "certbot is required for the Let's Encrypt certificate and apt could not provide it.
-  Install it (sudo apt-get install -y certbot) and re-run the same command; the
-  panel stays closed on loopback until a certificate exists."
-    fi
-    if [[ $have_cert -eq 1 ]]; then
-        vlog "certificate for $DOMAIN already present — skipping issuance"
-    else
-        info "certbot: requesting the certificate (up to 5 min)"
-        local cb_out cb_rc
+    if [[ $NGINX_HAVE_CERT -eq 0 ]]; then
+        emit_vhost 1 | q_write "$NGINX_SITE" 0644 0 || die 'could not write the managed nginx ACME site'
+        nginx_apply
+        # With active ufw the ACME HTTP-01 challenge needs port 80.
+        fw_allow_tag '80/tcp' 'quantum:installer:panel-http'
+        info 'certbot: requesting the certificate (up to 5 min)'
         local -a cb_args=(certonly --webroot -w "$ACME_WEBROOT" -d "$DOMAIN" --cert-name "$DOMAIN"
-                          --non-interactive --agree-tos --keep-until-expiring --no-eff-email)
-        if [[ -n "$EMAIL" ]]; then cb_args+=(-m "$EMAIL"); else cb_args+=(-m "admin@$DOMAIN"); fi
-        cb_out="$(trun 300 certbot "${cb_args[@]}" 2>&1)" && cb_rc=0 || cb_rc=$?
-        if [[ $cb_rc -ne 0 ]]; then
-            warn "certbot FAILED (exit $cb_rc) — exact output:"
-            while IFS= read -r l; do warn "certbot: $l"; done <<< "$cb_out"
-            rm -rf "$snap"
-            die "no certificate issued — the panel is NOT exposed (loopback only).
-  The ACME answer is already served on port 80, so nothing is half-configured:
-  fix DNS/port 80 for $DOMAIN and re-run the SAME command to finish."
-        fi
-        if ! panel_ssl_usable "$DOMAIN"; then
-            rm -rf "$snap"
-            die 'certbot completed but did not leave a valid matching certificate; HTTPS was not enabled'
-        fi
-        vlog "certificate issued for $DOMAIN"
+                          --non-interactive --agree-tos --keep-until-expiring --no-eff-email --no-directory-hooks
+                          -m "${EMAIL:-admin@$DOMAIN}")
+        trun 300 certbot "${cb_args[@]}" >/dev/null 2>&1 \
+            || die 'no certificate issued; check the Certbot log, DNS and public port 80 before retrying'
+        panel_ssl_usable "$DOMAIN" || die 'certbot completed but did not leave a valid matching certificate'
     fi
 
-    # renewal conf must keep the webroot authenticator (certbot writes it)
-    local renew_conf="$LE_DIR/renewal/$DOMAIN.conf"
-    if [[ -f "$renew_conf" ]] && grep -q 'authenticator = webroot' "$renew_conf"; then
-        vlog "renewal config keeps the webroot authenticator ($renew_conf)"
-    else
-        warn "renewal config missing or not webroot-based ($renew_conf) — renewals may fail; check: certbot certificates"
-    fi
-    # deploy hook: certbot runs it after EVERY renewal (reload-only, never restart)
-    q_write "$RENEW_HOOK" 0755 <<'HOOK'
+    emit_vhost 2 | q_write "$NGINX_SITE" 0644 0 || die 'could not write the managed nginx TLS site'
+    nginx_apply
+
+    # An externally managed certificate may be reused but its renewal is not ours.
+    if panel_owns_renewal "$DOMAIN"; then
+        q_write "$RENEW_HOOK" 0755 0 <<HOOK
 #!/bin/sh
 # quantum-panel: reload (never restart) nginx after a certificate renewal
-systemctl reload nginx >/dev/null 2>&1 || nginx -s reload >/dev/null 2>&1 || true
+[ "\${RENEWED_LINEAGE:-}" = "$LE_DIR/live/$DOMAIN" ] || exit 0
+timeout --kill-after=5 30 nginx -t && timeout --kill-after=5 15 systemctl reload nginx
 HOOK
-    vlog "renewal deploy hook installed: $RENEW_HOOK"
-
-    # ---------------- TLS server block (cert now exists) ----------------
-    emit_vhost 2 | q_write "$NGINX_SITE" 0644 || die "could not write $NGINX_SITE"
-    if ! nginx_test_config; then
-        warn "nginx -t FAILED after adding the TLS server block — restoring the port-80-only vhost"
-        emit_vhost 1 | q_write "$NGINX_SITE" 0644 || true
-        nginx_test_config || warn "nginx -t STILL fails after rollback — conflict outside our files"
-        trun 15 systemctl reload nginx >/dev/null 2>&1 || true
-        rm -rf "$snap"
-        die "domain mode aborted: the TLS vhost does not validate; the port-80-only vhost is restored"
     fi
-    trun 15 systemctl reload nginx >/dev/null 2>&1 \
-        || warn "systemctl reload nginx failed — run manually: systemctl reload nginx"
-    vlog "vhost live: http://$DOMAIN/ → https, https://$DOMAIN/ → 127.0.0.1:${PORT} (panel)"
-
-    # firewall 80/443 and the loopback bind were done BEFORE issuance (see
-    # above and bind_step) — nothing is left open behind a dead port.
-
-    # ---------------- TRUSTED_PROXY_IPS via a systemd drop-in ----------------
-    local dropdir; dropdir="$(dirname "$TRUSTED_PROXY_DROPIN")"
-    mkdir -p "$dropdir"
-    if [[ -f "$TRUSTED_PROXY_DROPIN" ]] \
-        && [[ "$(cat "$TRUSTED_PROXY_DROPIN" 2>/dev/null)" == "[Service]
-Environment=TRUSTED_PROXY_IPS=127.0.0.1" ]]; then
-        vlog "trusted-proxy drop-in already current"
-    else
-        q_write "$TRUSTED_PROXY_DROPIN" 0644 <<'DROP'
+    if [[ ! -f "$TRUSTED_PROXY_DROPIN" ]]; then
+        q_write "$TRUSTED_PROXY_DROPIN" 0644 0 <<'DROP'
 [Service]
 Environment=TRUSTED_PROXY_IPS=127.0.0.1
 DROP
         DROPIN_CHANGED=1
-        vlog "TRUSTED_PROXY_IPS=127.0.0.1 set via $TRUSTED_PROXY_DROPIN"
     fi
-    trun 15 systemctl daemon-reload >/dev/null 2>&1 || true
-
-    rm -rf "$snap"
-    return 0
+    trun 15 systemctl daemon-reload >/dev/null 2>&1 || die 'systemd could not load the panel service configuration'
 }
 
 # ---------------------------------------------------------------------------
@@ -1706,7 +1831,7 @@ firewall_step() {
 # Start + verify
 # ---------------------------------------------------------------------------
 start_service() {
-    [[ $NO_START -eq 1 ]] && { info "--no-start: not enabling (systemctl enable --now quantum-panel)"; return 0; }
+    local failed=0
     # Ownership: panel.json is written by the credential step as root; the
     # hardened unit runs the panel as $PANEL_USER — it must be able to read
     # its own credentials (RUNBOOK-FIXES item 3; RC2 silently ran with
@@ -1723,16 +1848,18 @@ start_service() {
     if [[ $REPLACED_BINARY -eq 1 || $RESTART_PANEL -eq 1 ]] \
         && trun 15 systemctl is-active --quiet quantum-panel.service; then
         vlog "panel service config changed this run — restarting the already-active service"
-        trun 30 systemctl restart quantum-panel.service \
-            || warn "restart failed — checking the service state below"
+        trun 30 systemctl restart quantum-panel.service || failed=1
     fi
-    trun 30 systemctl enable --now quantum-panel.service >/dev/null 2>&1 \
-        || warn "systemctl enable --now failed — checking the service state below"
+    if [[ $failed -eq 0 ]]; then
+        trun 30 systemctl enable --now quantum-panel.service >/dev/null 2>&1 || failed=1
+    fi
     sleep 2
-    if ! trun 15 systemctl is-active --quiet quantum-panel.service; then
-        warn "service failed — rolling the binary back if we replaced it"
-        [[ -f "${BIN}.bak" ]] && { cp -a "${BIN}.bak" "$BIN"; trun 15 systemctl restart quantum-panel.service || true; }
-        die "quantum-panel.service failed to start; journal: journalctl -u quantum-panel -n 50"
+    if [[ $failed -eq 1 ]] || ! trun 15 systemctl is-active --quiet quantum-panel.service; then
+        if [[ $REPLACED_BINARY -eq 1 && -f "${BIN}.bak" ]]; then
+            cp -a "${BIN}.bak" "$BIN" && trun 15 systemctl restart quantum-panel.service \
+                || warn 'could not restore the previous panel service'
+        fi
+        die 'quantum-panel.service failed to start or restart; journal: journalctl -u quantum-panel -n 50'
     fi
     vlog "quantum-panel.service active"
 }
@@ -1741,53 +1868,62 @@ verify() {
     local ok=1
     [[ -n "$DOMAIN" ]] || DOMAIN="$(panel_ssl_domain)"
     trun 15 systemctl is-active --quiet quantum-panel.service || { warn "service inactive"; ok=0; }
-    # nginx-only: the panel binds LOOPBACK and nginx is the one public door.
-    local _attempt probe=0 ngx=0
+    trun 15 systemctl is-active --quiet nginx || { warn 'nginx service inactive'; ok=0; }
+    # The loopback listener alone is never a successful install.
+    local _attempt probe=0
     for _attempt in 1 2 3 4 5; do
         if trun 6 bash -c "exec 3<>/dev/tcp/127.0.0.1/${PORT}" 2>/dev/null; then probe=1; break; fi
         sleep 1
     done
-    if [[ $probe -eq 1 ]]; then
-        vlog "panel HTTP port ${PORT} answers on loopback (behind nginx)"
-    else
+    if [[ $probe -eq 0 ]]; then
         warn "panel port ${PORT} does not answer on loopback yet"
         ok=0
     fi
-    for _attempt in 1 2 3; do
-        if trun 6 bash -c "exec 3<>/dev/tcp/127.0.0.1/443" 2>/dev/null; then ngx=1; break; fi
-        sleep 1
-    done
-    if [[ $ngx -eq 1 ]]; then
-        vlog "nginx answers on 443 (https://$DOMAIN/)"
+    verify_login || ok=0
+    [[ $ok -eq 1 ]] || { warn 'VERIFY: problems above'; return 1; }
+    if [[ ${1:-} != --quiet ]]; then report_verified; fi
+}
+
+verify_login() (
+    # Use the domain for SNI and certificate checks, but only the local nginx
+    # listener. The private login path travels on stdin, never in curl's argv.
+    local path="/" body response code content_type
+    read_panel_base || true  # an empty configured base path uses /
+    if [[ -n "$PANEL_BASE" ]]; then path="/${PANEL_BASE%/}/"; fi
+    if ! have curl; then
+        warn 'curl is required to verify the local HTTPS endpoint'; return 1
+    fi
+    if [[ -z "$DOMAIN" || ! "$path" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+        warn 'local HTTPS probe: missing domain or invalid panel login path'; return 1
+    fi
+    body="$(mktemp "$(installer_tmpdir)/quantum-login.XXXXXX")" \
+        || { warn 'could not stage the HTTPS verification response'; return 1; }
+    trap 'rm -f -- "$body"' EXIT
+    if response="$(printf 'url = "https://%s%s"\n' "$DOMAIN" "$path" | \
+        trun 15 curl -q --noproxy '*' --proto '=https' --resolve "$DOMAIN:443:127.0.0.1" \
+            --connect-timeout 5 --max-time 10 --max-filesize 4194304 --config - \
+            -sS -o "$body" -w '%{http_code}\n%{content_type}' 2>/dev/null)"; then
+        code="${response%%$'\n'*}" content_type="${response#*$'\n'}"
     else
-        warn "nginx 443 does not answer yet — check: systemctl status nginx; nginx -t"
-        ok=0
+        warn "local HTTPS login route failed the TLS/connection check (curl exit $?)"
+        return 1
     fi
-    # Verify the actual login route through the intended nginx vhost. The
-    # private path travels on stdin, not in curl's argv or diagnostics.
-    if [[ $ngx -eq 1 ]]; then
-        local code path="/"
-        read_panel_base
-        if [[ -n "$PANEL_BASE" ]]; then path="/${PANEL_BASE%/}/"; fi
-        if ! have curl; then
-            warn 'curl is required to verify the local HTTPS endpoint'; ok=0
-        elif [[ -z "$DOMAIN" || ! "$path" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-            warn 'local HTTPS probe: missing domain or invalid panel login path'; ok=0
-        elif code="$(printf 'url = "https://%s%s"\n' "$DOMAIN" "$path" | \
-            trun 15 curl -q --noproxy '*' --proto '=https' --resolve "$DOMAIN:443:127.0.0.1" \
-                --connect-timeout 5 --max-time 10 --config - -sS -o /dev/null -w '%{http_code}' 2>/dev/null)"; then
-            if [[ "$code" == 200 ]]; then
-                vlog 'local HTTPS login route answered through nginx (HTTP 200)'
-            else
-                warn "local HTTPS login route returned HTTP ${code:-unknown} through nginx (expected 200)"; ok=0
-            fi
-        else
-            warn "local HTTPS login route failed the TLS/connection check (curl exit $?)"; ok=0
-        fi
+    if [[ "$code" != 200 ]]; then
+        [[ "$code" =~ ^[0-9]{3}$ ]] || code=unknown
+        warn "local HTTPS login route returned HTTP $code through nginx (expected 200)"
+        return 1
     fi
-    [[ $ok -eq 1 ]] && info 'VERIFY: OK (local HTTPS; public ingress not tested)' || { warn 'VERIFY: problems above'; return 1; }
+    if ! [[ "${content_type,,}" == text/html || "${content_type,,}" == text/html\;* ]] || \
+        ! panel_login_complete 5 < "$body"; then
+        warn 'local HTTPS response did not contain complete Quantum login HTML'
+        return 1
+    fi
+    vlog 'verified the complete Quantum login HTML through local HTTPS'
+)
+
+report_verified() {
+    info 'VERIFY: OK (local HTTPS; public ingress not tested)'
     print_access_proof
-    return 0
 }
 
 # Reachability proof + exact URLs — additive OUTPUT only: never enables or
@@ -1833,7 +1969,7 @@ check_install() {
     if [[ -z "$DOMAIN" ]]; then
         warn "no domain found in the nginx vhost — the panel is not reachable"
     fi
-    "$BIN" version 2>/dev/null || true
+    trun 10 "$BIN" version 2>/dev/null || true
     trun 15 systemctl is-active quantum-panel.service 2>/dev/null || true
     if [[ -f "$UNIT" ]] && grep -q "ProtectSystem=strict" "$UNIT"; then
         info "hardened unit present"
@@ -1843,8 +1979,7 @@ check_install() {
     if [[ -e "$NGINX_ENABLED" ]]; then
         info "domain mode: nginx vhost present ($NGINX_ENABLED)"
     fi
-    verify || true
-    exit 0
+    verify
 }
 
 # ---------------------------------------------------------------------------
@@ -1896,17 +2031,9 @@ if [[ $VERIFY_ONLY -eq 1 ]]; then verify_binary_only; exit 0; fi   # no root/sys
 # the operator's own nginx sites).
 # phase 14 prereqs for the panel host: time sync check
 panel_prereq_step() {
-    # panel.json is JSON: every metadata edit (bind_host, port, username)
-    # goes through python3. A minimal image may not ship it, and failing at
-    # the bind step would leave the panel on its old public bind.
-    if ! have python3; then
-        vlog "python3 missing — installing (panel.json edits require it)"
-        apt_install python3 || die "python3 is required to configure panel.json (apt-get install -y python3)"
-    fi
-    have python3 || die "python3 is required to configure panel.json"
-    if systemctl is-active --quiet chrony 2>/dev/null || systemctl is-active --quiet chronyd 2>/dev/null; then
+    if trun 5 systemctl is-active --quiet chrony 2>/dev/null || trun 5 systemctl is-active --quiet chronyd 2>/dev/null; then
         info "time sync: chrony active"
-    elif systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
+    elif trun 5 systemctl is-active --quiet systemd-timesyncd 2>/dev/null; then
         info "time sync: systemd-timesyncd active"
     else
         warn "no active time sync — TLS and tokens need a sane clock"
@@ -2063,8 +2190,8 @@ print_final_notes() {
     [[ -n "$PANEL_BASE" ]] && bp="/${PANEL_BASE#/}"
     quantum_fx 1
     print_success
+    info 'On-server HTTPS verified; public ingress not tested. To check from a separate client, run bash install-panel.sh --check-external.'
     info "done — login: https://$DOMAIN${bp}/"
-    [[ -n "$PANEL_BASE" ]] && vlog "base path '/${PANEL_BASE}' is random by design (saved in ${PANEL_DIR}/initial-login-url)"
     info "not applied (your call): SSH keys only, PermitRootLogin no, ufw after the SSH door is proven"
     return 0
 }
@@ -2084,7 +2211,9 @@ run_install() {
         acquire_lock
         need_systemd
         check_install
+        return
     fi
+    [[ $NO_START -eq 0 ]] || die '--no-start cannot complete a verified install; use --verify-only to check bytes without installing'
     # No nginx domain means no public door. Refuse before any install step.
     if [[ -z "$DOMAIN" ]]; then
         die "this installer is nginx-only: a domain is required.
@@ -2095,19 +2224,21 @@ run_install() {
     start_install_log
     acquire_lock
 
-    STEP_TOTAL=12
+    STEP_TOTAL=$((12 + WITH_HOST_TUNING))
     info "quantum ${VERSION} · installer ${SCRIPT_VERSION} · domain ${DOMAIN}"
-    # Print each step before its work, so an apt or ACME delay is visible.
+    # Check the existing nginx layout/conflicts before writing any panel files.
+    need_systemd
+    step "nginx preflight";          nginx_preflight
+    step "prerequisites";            panel_prereq_step
     step "binary";                   install_binary
     step "console + installer copy"; management_cli_step
-    # Require systemd only after the binary has been verified.
-    need_systemd
-    step "prerequisites";            panel_prereq_step
     step "service user";             create_user
     step "admin credential";         credential_step
     step "loopback bind";            bind_step
     step "systemd unit";             write_unit
-    step "hardening";                hardening_step
+    if [[ $WITH_HOST_TUNING -eq 1 ]]; then
+        step "legacy host tuning (explicit opt-in)"; hardening_step
+    fi
     # Use the panel's configured port rather than assuming the default.
     PORT="$(panel_json_port port "$PORT")"
     TLS_PORT="$(panel_json_port tls_port "$TLS_PORT")"
@@ -2115,9 +2246,15 @@ run_install() {
     if [[ $UNIT_CHANGED -eq 1 || $DROPIN_CHANGED -eq 1 || $BIND_CHANGED -eq 1 ]]; then
         RESTART_PANEL=1
     fi
-    step "firewall";                 firewall_step
     step "service";                  start_service
-    step "verify";                   verify
+    step "verify";                   verify --quiet
+    trun 15 systemctl enable nginx >/dev/null 2>&1 || die 'systemctl enable nginx failed'
+    # Commit before cleanup: a partial removal must never be used as a snapshot.
+    local snap="$NGINX_SNAPSHOT"
+    NGINX_SNAPSHOT=""
+    rm -rf -- "$snap" || warn 'could not remove the nginx rollback snapshot'
+    step "firewall";                 firewall_step
+    report_verified
     print_final_notes
 }
 
