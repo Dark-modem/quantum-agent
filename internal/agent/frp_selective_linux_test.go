@@ -32,6 +32,39 @@ func selectiveFixtureIdentity() (agentIdentity, bool) {
 	return agentIdentity{ID: selectiveFixtureID, Key: "synthetic-only", Server: "https://panel.test", TLSPin: strings.Repeat("a", 64)}, true
 }
 
+// selectiveFixtureShell returns the bytes of a shell that keeps running after
+// it is copied under another name, and fails the test when none is available.
+func selectiveFixtureShell(t *testing.T, stdin *os.File) []byte {
+	t.Helper()
+	for _, name := range []string{"/bin/sh", "/bin/dash", "/bin/bash"} {
+		base, err := os.ReadFile(name)
+		if err != nil || len(base) < 64 {
+			continue
+		}
+		candidate := filepath.Join(t.TempDir(), "renamed-fixture")
+		if err := os.WriteFile(candidate, append(bytes.Clone(base), 'A'), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(candidate, "-c", "read fixture")
+		cmd.Stdin = stdin
+		if err := cmd.Start(); err != nil {
+			continue
+		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		select {
+		case <-exited: // a multi-call program: unusable under another name
+			continue
+		case <-time.After(300 * time.Millisecond):
+		}
+		_ = cmd.Process.Kill()
+		<-exited
+		return base
+	}
+	t.Fatal("no shell that runs under another name is available for the executable fixture")
+	return nil
+}
+
 func TestSelectiveFRPUnknownRuntimeIsStaged(t *testing.T) {
 	oldIdentity := frpLoadIdentity
 	frpLoadIdentity = selectiveFixtureIdentity
@@ -92,13 +125,18 @@ func TestSelectiveFRPManagedChildActivationAndRollback(t *testing.T) {
 	ctx := context.Background()
 	// These are synthetic executable bytes, not FRP. The launch, PIDs,
 	// /proc/<pid>/exe, stop, and failed exec are real, without any network.
-	sleep, err := os.ReadFile("/usr/bin/sleep")
-	if err != nil || len(sleep) < 64 {
-		t.Fatalf("test ELF fixture unavailable: %v", err)
+	// The base is a shell because a renamed copy of a shell still runs. Do not
+	// use coreutils sleep: Ubuntu 26.04 ships it as a multi-call program that
+	// exits at once under another name, so the managed child was already gone.
+	stdin, stdinWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	a := append(bytes.Clone(sleep), 'A')
-	b := append(bytes.Clone(sleep), 'B')
-	badELF := append(bytes.Clone(sleep[:64]), 'C') // valid header, non-launchable
+	t.Cleanup(func() { _ = stdin.Close(); _ = stdinWrite.Close() })
+	base := selectiveFixtureShell(t, stdin)
+	a := append(bytes.Clone(base), 'A')
+	b := append(bytes.Clone(base), 'B')
+	badELF := append(bytes.Clone(base[:64]), 'C') // valid header, non-launchable
 	pub, signer, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +155,9 @@ func TestSelectiveFRPManagedChildActivationAndRollback(t *testing.T) {
 	failedStarts, fetchCalls := 0, 0
 	frpSpawn = func(bin, _ string) (frpProcess, error) {
 		lastLaunch = bin
-		cmd := exec.Command(bin, "3600")
+		// Blocks on the held-open stdin until the test stops it; no child of its own.
+		cmd := exec.Command(bin, "-c", "read fixture")
+		cmd.Stdin = stdin
 		if err := cmd.Start(); err != nil {
 			failedStarts++
 			return nil, err
