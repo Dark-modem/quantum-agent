@@ -1,0 +1,135 @@
+name: Dev Agent runtime and installer
+on:
+  push:
+    branches:
+      - dev/agent
+      - dev/agent-installer
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    if: ${{ github.event.deleted == false && github.event.forced == false }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      GIT_NO_REPLACE_OBJECTS: '1'
+      GIT_NO_LAZY_FETCH: '1'
+      GOENV: 'off'
+      GOFLAGS: '-mod=readonly'
+      GONOPROXY: 'none'
+      GOPROXY: 'off'
+      GOSUMDB: 'off'
+      GOTOOLCHAIN: 'local'
+      GOVCS: '*:off'
+      GOWORK: 'off'
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test, build and verify the pushed commit
+        id: package
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          PUSH_SHA: ${{ github.event.after }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/dev/agent) component=agent ;;
+            refs/heads/dev/agent-installer) component=agent-installer ;;
+            *) exit 1 ;;
+          esac
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "$PUSH_SHA" ]]
+          clean_source() {
+            local head status
+            head="$(git rev-parse --verify HEAD)"
+            status="$(git status --porcelain=v1 --untracked-files=all --ignored=matching)"
+            [[ "$head" == "$GITHUB_SHA" && -z "$status" ]]
+          }
+          clean_source
+          # Requires preinstalled Go and a populated module cache, including the pinned
+          # protocol module. A cache miss fails closed; this job never provisions either.
+          [[ "$(go env GOVERSION)" == go1.26.9 ]] || { printf '%s\n' 'Go 1.26.9 must be on PATH.' >&2; exit 1; }
+          [[ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" == "linux/$ARCH" ]]
+          export GOOS=linux GOARCH="$ARCH"
+          go mod verify
+          go test -count=1 ./...
+          clean_source
+          out="$RUNNER_TEMP/dev-candidate"
+          mkdir -- "$out"
+          asset="$out/quantum-agent-linux-$ARCH"
+          version="v0.0.0-dev.$GITHUB_SHA"
+          build_time="$(git show -s --format=%cI "$GITHUB_SHA")"
+          pkg=github.com/Dark-modem/quantum-agent/internal/agent
+          go build -trimpath -buildvcs=false \
+            -ldflags "-s -w -X $pkg.panelVersion=$version -X $pkg.buildSHA=$GITHUB_SHA -X $pkg.buildTime=$build_time" \
+            -o "$asset" ./cmd/quantum-agent
+          report="$(timeout --kill-after=5s 10s "$asset" version --json)"
+          if [[ "$component" == agent-installer ]]; then
+            entry="$(git ls-tree --format='%(objectmode) %(objecttype)' "$GITHUB_SHA" -- install-agent.sh)"
+            [[ "$entry" == '100644 blob' || "$entry" == '100755 blob' ]]
+            git cat-file blob "$GITHUB_SHA:install-agent.sh" > "$out/install-agent.sh"
+            env -i PATH=/usr/bin:/bin bash --noprofile --norc -n -- "$out/install-agent.sh"
+          fi
+          python3 -I -B - "$asset" "$GITHUB_SHA" "$ARCH" "$version" "$report" "$component" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import re
+          import sys
+
+          asset, sha, arch, version, report, component = sys.argv[1:]
+          actual = json.loads(report)
+          expected = dict(name="quantum-agent", sha=sha, goos="linux", goarch=arch,
+                          version=version, go_version="go1.26.9")
+          if not isinstance(actual, dict) or any(actual.get(k) != v for k, v in expected.items()):
+              raise SystemExit("runtime self-report differs from requested identity")
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          asset = Path(asset)
+          checks = ["go mod verify", "go test -count=1 ./...", "version --json"]
+          manifest = {
+              "schema": "quantum.dev-candidate/v1", "channel": "dev", "role": "agent",
+              "component": component, "os": "linux", "arch": arch, "commit": sha,
+              "name": asset.name, "version": version, "sha256": digest(asset),
+              "signature": "unsigned", "install_ready": False,
+              "evidence": {"checks": checks, "self_report": {k: actual[k] for k in expected}},
+          }
+          if component == "agent-installer":
+              script = asset.with_name("install-agent.sh")
+              assignments = re.findall(rb"(?m)^SCRIPT_VERSION=.*$", script.read_bytes())
+              match = (re.fullmatch(rb'SCRIPT_VERSION="(v[0-9]+\.[0-9]+\.[0-9]+)"', assignments[0])
+                       if len(assignments) == 1 else None)
+              if match is None:
+                  raise SystemExit("expected an exact tracked installer SCRIPT_VERSION")
+              # The offline installer needs an independently trusted binary and checksum.
+              # These are same-commit candidate bytes, not an authenticated install bundle.
+              checksum = asset.with_name(f"{asset.name}.sha256")
+              checksum.write_text(f"{manifest['sha256']}  {asset.name}\n", encoding="ascii")
+              manifest["companion"] = {k: manifest[k] for k in ("name", "version", "commit", "sha256")}
+              manifest["companion"].update(checksum_name=checksum.name, checksum_sha256=digest(checksum))
+              manifest.update(name=script.name, version=match[1].decode("ascii"), sha256=digest(script))
+              checks.append("bash -n install-agent.sh")
+          (asset.parent / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+          printf 'component=%s\n' "$component" >> "$GITHUB_OUTPUT"
+      - name: Upload unsigned Dev candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dev-${{ steps.package.outputs.component }}-linux-${{ matrix.arch }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dev-candidate/
+          if-no-files-found: error
+          overwrite: false

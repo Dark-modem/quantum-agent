@@ -13,12 +13,19 @@ package agent
 //     system tooling (tincd / wg) with no version string when unknown.
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Dark-modem/quantum-agent/internal/engine"
@@ -39,6 +46,27 @@ func engineProcPIDs(st engineProcState) []int {
 		return []int{pid}
 	}
 	return nil
+}
+
+// frpManagedExecutableSHA reads the kernel's executable for this exact
+// managed child, not its launch pathname (which could have been replaced).
+// The os.Process is checked on both sides so a reaped PID cannot prove a
+// different process's executable.
+func frpManagedExecutableSHA(ctx context.Context, p *frpExecProcess) (string, error) {
+	if !frpSelectivePlatform() || p == nil || p.Pid() <= 0 || p.Signal(syscall.Signal(0)) != nil {
+		return "", errors.New("managed FRP child is not running")
+	}
+	f, err := os.Open("/proc/" + strconv.Itoa(p.Pid()) + "/exe")
+	if err != nil {
+		return "", errors.New("managed FRP executable is unknown")
+	}
+	defer f.Close()
+	digest := sha256.New()
+	n, err := io.Copy(digest, io.LimitReader(frpContextReader{ctx, f}, frpSelectiveMaxExec+1))
+	if err != nil || n == 0 || n > frpSelectiveMaxExec || p.Signal(syscall.Signal(0)) != nil {
+		return "", errors.New("managed FRP executable could not be proved")
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 // ---- ProcessInfoer (one method per process driver) --------------------
