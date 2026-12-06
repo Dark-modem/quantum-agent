@@ -56,13 +56,15 @@ func diagIdentityShape() map[string]any {
 		return map[string]any{"present": false, "error": err.Error()}
 	}
 	return map[string]any{
-		"present":     true,
-		"id":          diagRedactValue(id.ID),
-		"key":         diagRedactValue(id.Key),
-		"server":      id.Server, // the panel URL is operationally needed (not a secret)
-		"name":        id.Name,
-		"tls_pin":     diagRedactValue(id.TLSPin),
-		"enrolled_at": id.EnrolledAt,
+		"present": true,
+		"id":      diagRedactValue(id.ID),
+		"key":     diagRedactValue(id.Key),
+		"server":  id.Server, // the panel URL is operationally needed (not a secret)
+		"name":    id.Name,
+		// The recorded controller certificate authority (public-key hashes,
+		// shown by prefix; none before the first verified connection).
+		"controller_tls_pins": agentControllerPinsSummary(),
+		"enrolled_at":         id.EnrolledAt,
 	}
 }
 

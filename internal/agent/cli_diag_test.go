@@ -21,10 +21,15 @@ func TestDiagBundleRedacted(t *testing.T) {
 	infra.ConfigDir = t.TempDir()
 	t.Cleanup(func() { infra.ConfigDir = origCfgForDiag(oldCfg) })
 
-	// Seed secrets: the enrollment (key + pin), a Matrix state file with a
-	// token, and a private-key file in the state dir.
-	enroll := `{"id":"diag-agent-1","key":"SUPER-SECRET-AGENT-KEY-0123456789","server":"https://panel.example:7443/qbase","name":"diag","tls_pin":"PIN1234567890ABCDEF"}`
+	// Seed secrets: the enrollment (key), a Matrix state file with a token,
+	// and a private-key file in the state dir. Plus the controller's pin
+	// record, which is not secret and is shown by prefix.
+	enroll := `{"id":"diag-agent-1","key":"SUPER-SECRET-AGENT-KEY-0123456789","server":"https://panel.example:7443/qbase","name":"diag"}`
 	if err := os.WriteFile(agentIdentityPath(), []byte(enroll), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pin := strings.Repeat("ab", 32)
+	if err := agentSaveControllerPins(agentControllerPins{Origin: "https://panel.example:7443", SPKIs: []string{pin}}); err != nil {
 		t.Fatal(err)
 	}
 	in := matrixInstance{ID: "matrix2"}
@@ -46,7 +51,7 @@ func TestDiagBundleRedacted(t *testing.T) {
 
 	secrets := []string{
 		"SUPER-SECRET-AGENT-KEY-0123456789", "MATRIX-PSK-SECRET-9876543210",
-		"PRIVATE-KEY-MATERIAL-abcdef", "PIN1234567890",
+		"PRIVATE-KEY-MATERIAL-abcdef",
 	}
 
 	// The diag payload with a tunnel/balancer section carrying a token-ish
@@ -75,6 +80,12 @@ func TestDiagBundleRedacted(t *testing.T) {
 	}
 	if !strings.Contains(text, "sha256:") {
 		t.Fatalf("no redacted fingerprints in the bundle:\n%s", text)
+	}
+	// The controller's certificate authority is named for the operator: its
+	// origin and a key prefix, never the whole pin.
+	if !strings.Contains(text, `"controller_tls_pins"`) || !strings.Contains(text, `"origin": "https://panel.example:7443"`) ||
+		!strings.Contains(text, `"spki_sha256_prefix": "abababababab"`) || strings.Contains(text, pin) {
+		t.Fatalf("controller pins summary missing or not by prefix:\n%s", text)
 	}
 	// 3. The state-dir files are fingerprinted, contents absent.
 	if !strings.Contains(text, "private.key") {

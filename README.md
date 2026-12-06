@@ -65,7 +65,28 @@ bash install-agent.sh --upgrade       # newest verified release; config and iden
 bash install-agent.sh --check         # service, enrollment and SSH path; with --server also the panel certificate
 bash install-agent.sh --uninstall     # add --purge to delete /etc/quantum-agent as well
 bash install-agent.sh --verify-only   # downloads and verifies only; installs nothing
+bash install-agent.sh --unpin         # a replaced certificate authority — see below
 ```
+
+## The Panel's certificate authority
+
+At its first verified connection the agent records the **certificate authority**
+keys of the Panel — root and intermediates, in `/etc/quantum-agent/controller-pins.json`
+— and from then on refuses a Panel whose certificate does not chain through one of
+them, before it sends its credentials. The Panel's own certificate is not pinned: it
+is renewed on a schedule, and a renewed certificate keeps every agent connected.
+Only a replaced certificate authority is refused: a new CA in IP mode, or another CA
+behind a domain. The agent then logs `certificate authority changed` and waits for an
+operator on that server, who has verified that the Panel really changed:
+
+```bash
+bash install-agent.sh --unpin                    # behind a domain
+bash install-agent.sh --server https://<panel-host>:7443/<base> --ca-file quantum-ca.crt --unpin
+                                                 # IP mode: the new CA is trusted in the same step
+```
+
+The agent records the new authority at its next verified connection.
+`quantum-agent status` and `quantum-agent diag` show what is recorded.
 
 ## Build from source
 

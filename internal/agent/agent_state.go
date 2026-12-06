@@ -1,10 +1,12 @@
 package agent
 
-// Agent-local persistence: the enrollment identity (agent.json) and the
-// desired-state journal (agent-state.json). Both live in infra.ConfigDir, carry
-// 0600 permissions and are written atomically (temp file + rename), so the
-// agent is self-healing after a crash or reboot: the last received desired
-// state, its progress and the last controller-connection status all survive.
+// Agent-local persistence: the enrollment identity (agent.json), the
+// desired-state journal (agent-state.json) and the controller's certificate
+// authority pins (controller-pins.json, see controller_tls.go). All live in
+// infra.ConfigDir, carry 0600 permissions and are written atomically (temp
+// file + rename), so the agent is self-healing after a crash or reboot: the
+// last received desired state, its progress and the last
+// controller-connection status all survive.
 
 import (
 	"bytes"
@@ -25,7 +27,6 @@ type agentIdentity struct {
 	Server     string `json:"server"`
 	BasePath   string `json:"base_path,omitempty"`
 	Name       string `json:"name,omitempty"`
-	TLSPin     string `json:"tls_pin,omitempty"` // SHA-256 of the leaf cert SPKI (TOFU)
 	EnrolledAt string `json:"enrolled_at,omitempty"`
 }
 

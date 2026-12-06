@@ -47,7 +47,8 @@
 #        [--ca-file FILE] \
 #        [--ssh-port N] [--open PORT[/tcp|/udp]]... [--enable-firewall] \
 #        [--with-fail2ban] [--no-start] [--check] [--yes]
-#        [--upgrade] [--uninstall [--purge]] [--verify-only] [--script-version]
+#        [--upgrade] [--uninstall [--purge]] [--unpin [--server URL] [--ca-file FILE]] \
+#        [--verify-only] [--script-version]
 #
 # Release acquisition (owner's order 2026-12-06: the agent installer is
 # self-sufficient and fully separate from the panel's):
@@ -97,6 +98,18 @@
 #     --uninstall removes it again.
 # Without it the installer stops BEFORE the token is used and says so.
 #
+# Controller pins: at its first verified connection the agent records the
+# CERTIFICATE AUTHORITY keys of the panel (root and intermediates — not the
+# panel's certificate, which is renewed on a schedule) in
+# /etc/quantum-agent/controller-pins.json, and from then on refuses a panel
+# whose certificate does not chain through one of them. A renewed
+# certificate keeps working. Only a replaced certificate authority is
+# refused, and that needs an operator on this host:
+#   bash install-agent.sh --unpin
+# With --server the panel's certificate is verified first — and its new CA
+# trusted with --ca-file — so the new authority is recorded from a connection
+# this host has verified. The service is restarted to reconnect at once.
+#
 # Secrets: the enrollment token is read from --token-file/--token/env, handed
 # to the privileged re-run on its command line when the script takes sudo
 # itself, passed to the binary via argv once, and never printed, logged or
@@ -110,7 +123,7 @@ export DEBIAN_FRONTEND=noninteractive
 SCRIPT_NAME="install-agent.sh"
 # The installer's OWN version — independent of the agent release it installs
 # (same contract as install-panel.sh; `--script-version` prints it).
-SCRIPT_VERSION="v1.3.1"
+SCRIPT_VERSION="v1.3.2"
 REPO="Dark-modem/quantum-agent"
 PANEL_REPO="Dark-modem/quantum-panel"   # the release line that ships the signed bundle
 SELF_URL="https://raw.githubusercontent.com/${REPO}/main/install-agent.sh"
@@ -165,11 +178,11 @@ VERSION="latest" BINARY="" CHECKSUM="" CA_FILE=""
 CA_STORE_TOOL="" CA_STORE_DIR="" PANEL_TLS_WHY=""
 SSH_PORT="" ENABLE_FIREWALL=0 WITH_FAIL2BAN=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 ASSUME_YES=0
 OPEN_RULES=()
-UNINSTALL=0 PURGE=0 UPGRADE=0
+UNINSTALL=0 PURGE=0 UPGRADE=0 UNPIN=0
 STAGED_COPY=""   # internal: the private copy this script was re-run from
 ORIG_ARGS=("$@")
 
-usage() { sed -n '3,104p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,117p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -194,13 +207,14 @@ while [[ $# -gt 0 ]]; do
         --uninstall)     UNINSTALL=1; shift;;
         --purge)         PURGE=1; UNINSTALL=1; shift;;
         --upgrade)       UPGRADE=1; shift;;
+        --unpin)         UNPIN=1; shift;;
         --staged-copy)   STAGED_COPY="${2:-}"; shift 2;;   # internal (see reexec_with_sudo)
         -h|--help)       usage; exit 0;;
         *) die "unknown argument: $1 (see --help)";;
     esac
 done
 
-[[ -n "$SERVER" || $CHECK_ONLY -eq 1 || $VERIFY_ONLY -eq 1 || $UNINSTALL -eq 1 || $UPGRADE -eq 1 ]] || die "--server is required (or use --check / --verify-only / --uninstall / --upgrade)"
+[[ -n "$SERVER" || $CHECK_ONLY -eq 1 || $VERIFY_ONLY -eq 1 || $UNINSTALL -eq 1 || $UPGRADE -eq 1 || $UNPIN -eq 1 ]] || die "--server is required (or use --check / --verify-only / --uninstall / --upgrade / --unpin)"
 if [[ -n "$BINARY" && -z "$CHECKSUM" && -f "${BINARY}.sha256" ]]; then
     CHECKSUM="$(trun 10 awk '{print $1}' "${BINARY}.sha256" 2>/dev/null || true)"
 fi
@@ -746,6 +760,31 @@ check --server reachability and token validity"
     info "enrolled with ${SERVER}"
 }
 
+# --unpin: forget the controller's recorded certificate authority. The agent
+# pins the CERTIFICATE AUTHORITY keys it saw at its first verified connection
+# (not the panel's certificate, which is renewed on a schedule); a panel
+# whose authority was replaced — a new CA in IP mode, another CA behind a
+# domain — is refused until an operator on this host says otherwise. With
+# --server the panel's certificate is verified first (and its CA trusted
+# with --ca-file), so the new authority is recorded from a connection this
+# host has verified.
+agent_unpin() {
+    [[ -x "$BIN" ]] || die "--unpin: no installed agent at $BIN"
+    [[ -s "${AGENT_DIR}/agent.json" ]] || die "--unpin: no enrollment at ${AGENT_DIR}/agent.json"
+    if [[ -n "$SERVER" ]]; then
+        normalize_server_url
+        panel_ca_step
+    else
+        info "no --server given: the panel's certificate was not checked here — the agent records whatever this host's trust store verifies next"
+    fi
+    # GRE_PANEL_DIR is pinned like enroll: the record the service reads.
+    GRE_PANEL_DIR="$AGENT_DIR" "$BIN" unpin
+    if systemctl is-active --quiet gre-agent.service 2>/dev/null; then
+        systemctl restart gre-agent.service \
+            && info "service restarted — it reconnects and records the certificate authority again"
+    fi
+}
+
 
 # ---------------------------------------------------------------------------
 # Step 3: hardened systemd unit
@@ -1208,6 +1247,7 @@ agent_uninstall() {
 if [[ $VERIFY_ONLY -eq 1 ]]; then verify_binary_only; exit 0; fi   # no root/systemd needed
 if [[ $UNINSTALL -eq 1 ]]; then agent_uninstall; exit 0; fi
 need_root
+if [[ $UNPIN -eq 1 ]]; then agent_unpin; exit 0; fi
 if [[ $CHECK_ONLY -eq 1 ]]; then
     need_systemd
     check_install

@@ -10,7 +10,9 @@
 #     $0 is under `bash <(curl …)`);
 #   - the panel's certificate: a panel installed without a domain carries
 #     one from its own CA, and the installer makes the host trust that CA
-#     before anything is enrolled — only a CA proven to sign this panel.
+#     before anything is enrolled — only a CA proven to sign this panel;
+#   - --unpin: forgetting the controller's recorded certificate authority,
+#     with the panel's certificate verified first when --server is given.
 # curl, wget, sudo and the trust-store tools are mocks on PATH. A fresh
 # ed25519 key signs a fresh fixture bundle, and the copy of the script under
 # test has that test key pinned. Everything else is the real script.
@@ -215,7 +217,7 @@ fn() { # name — one function of the script under test
 for f in info warn die have trun download cleanup arch_tag release_newest bundle_workspace \
          bundle_unpacker bundle_member bundle_verify fetch_bundle_binary fetch_binary install_binary \
          panel_tls_probe panel_tls panel_untrusted_help panel_ca_store panel_ca_refresh \
-         panel_ca_trust panel_ca_step panel_ca_untrust enroll; do
+         panel_ca_trust panel_ca_step panel_ca_untrust enroll normalize_server_url agent_unpin; do
     fn "$f" >> "$LIB"
 done
 PREAMBLE="$WORK/preamble.sh"
@@ -346,6 +348,7 @@ assert_rc 1 "a wrong --checksum is refused"; assert_has "…and says so" "checks
 # ===========================================================================
 help_ends_cleanly() { [[ "${OUTPUT##*$'\n'}" == "here." ]]; }
 sudo_not_called() { [[ ! -e "$SUDO_LOG" ]]; }
+unpin_handed_over() { grep -qx -- "--unpin" "$SUDO_LOG"; }   # the sudo log, line by line
 no_new_request() { [[ "$(wc -l < "$LOG")" == "$log_before" ]]; }
 pipe_of() { [[ -f "$1" ]] && tr '\n' '|' < "$1"; printf '\n'; }   # a log, for failure details
 sudo_argv_intact() {
@@ -393,12 +396,13 @@ SERVER_ARGS=(--server https://panel.example.test/base)
 
 OUTPUT="$(bash "$UNDER" --script-version 2>&1)"; RC=$?
 assert_rc 0 "--script-version exits 0"
-assert_has "…and names itself and its version" "install-agent.sh v1.3.1"
+assert_has "…and names itself and its version" "install-agent.sh v1.3.2"
 OUTPUT="$(bash "$UNDER" --help 2>&1)"; RC=$?
 assert_rc 0 "--help exits 0"
 assert_has "…shows the one-liner" \
     "bash <(curl -fsSL https://raw.githubusercontent.com/Dark-modem/quantum-agent/main/install-agent.sh)"
 assert_has "…and --ca-file for panels installed without a domain" "[--ca-file FILE]"
+assert_has "…and --unpin for a replaced certificate authority" "[--unpin [--server URL] [--ca-file FILE]]"
 assert_true "…and ends with the last line of its header" "$OUTPUT" help_ends_cleanly
 
 run "" -- --verify-only
@@ -449,6 +453,11 @@ run "" -- --token tok-fixture
 assert_rc 1 "a missing --server is refused before sudo is involved"
 assert_has "…and says so" "--server is required"
 assert_true "…sudo was not called" "$(pipe_of "$SUDO_LOG")" sudo_not_called
+
+run "" -- --unpin
+assert_rc 0 "--unpin alone is a complete command line"
+assert_lacks "…it is not asked for --server" "--server is required"
+assert_true "…and reaches the privileged re-run like an install" "$(pipe_of "$SUDO_LOG")" unpin_handed_over
 
 d="$(mktemp -d "$TMPDIR/quantum-agent-install.XXXXXX")"; cp "$UNDER" "$d/install-agent.sh"
 run "TEST_UID=0" -- --staged-copy "$d" --verify-only
@@ -615,6 +624,81 @@ lib_run "BIN=$fakebin" "AGENT_DIR=/etc/quantum-agent-under-test" "ASSUME_YES=0" 
 assert_rc 0 "enroll runs the agent"
 assert_same "…with GRE_PANEL_DIR pinned to the agent's directory, whatever the shell carried" \
     "$WORK/record" <(printf '/etc/quantum-agent-under-test\n')
+
+# ===========================================================================
+echo "# --unpin: a replaced certificate authority"
+unpinbin="$WORK/fake-unpin-agent"
+cat > "$unpinbin" <<'FAKE'
+#!/usr/bin/env bash
+# fake agent: records the state directory it was given and what it was asked
+printf 'state=%s args=%s\n' "${GRE_PANEL_DIR:-<unset>}" "$*" >> "$FAKE_RECORD"
+[[ "${UNPIN_RC:-0}" -eq 0 ]] || exit "$UNPIN_RC"
+printf 'agent: controller TLS pins cleared (fixture)\n'
+FAKE
+chmod 700 "$unpinbin"
+unpin_dir="$WORK/agent-dir"; mkdir -p "$unpin_dir"
+printf '{"id":"agt_fixture","key":"fixture-only"}\n' > "$unpin_dir/agent.json"
+unpin_record="$WORK/unpin-record"
+unpin_service='systemctl() { printf "service %s\n" "$*" >> "$FAKE_RECORD"; [[ "$1" == is-active ]] && return "${SERVICE_ACTIVE_RC:-1}"; return 0; }'
+unpin_not_called() { [[ ! -f "$unpin_record" ]] || ! grep -q "args=unpin" "$unpin_record"; }
+
+PANEL_TLS=public ca_op "BIN=$WORK/no-such-agent AGENT_DIR=$unpin_dir" -- 'agent_unpin'
+assert_rc 1 "--unpin without an installed agent is refused"
+assert_has "…and says so" "no installed agent at"
+
+PANEL_TLS=public ca_op "BIN=$unpinbin AGENT_DIR=$WORK/no-such-dir FAKE_RECORD=$unpin_record" -- 'agent_unpin'
+assert_rc 1 "--unpin without an enrollment is refused"
+assert_has "…and says so" "no enrollment at"
+
+rm -f "$unpin_record"
+PANEL_TLS=public ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_record SERVER=" -- \
+    "$unpin_service; agent_unpin"
+assert_rc 0 "--unpin without --server forgets the recorded authority"
+assert_same "…through the installed agent, on the directory the service reads" \
+    "$unpin_record" <(printf 'state=%s args=unpin\nservice is-active --quiet gre-agent.service\n' "$unpin_dir")
+assert_has "…and says that the panel was not checked" "the panel's certificate was not checked here"
+assert_has "…the agent's own message is passed on" "controller TLS pins cleared"
+
+rm -f "$unpin_record"
+PANEL_TLS=public ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_record SERVER= SERVICE_ACTIVE_RC=0" -- \
+    "$unpin_service; agent_unpin"
+assert_rc 0 "a running service is restarted after the record is cleared"
+assert_same "…in that order" "$unpin_record" \
+    <(printf 'state=%s args=unpin\nservice is-active --quiet gre-agent.service\nservice restart gre-agent.service\n' "$unpin_dir")
+assert_has "…and the installer says so" "service restarted"
+
+rm -f "$unpin_record"
+PANEL_TLS=public ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_record UNPIN_RC=3 SERVICE_ACTIVE_RC=0" -- \
+    "$unpin_service; agent_unpin"
+assert_rc 3 "when the agent cannot clear the record, --unpin fails"
+assert_lacks "…and the service is not restarted" "service restart"
+
+store_reset
+rm -f "$unpin_record"
+PANEL_TLS=private ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_record SERVICE_ACTIVE_RC=0" -- \
+    "$unpin_service; agent_unpin"
+assert_rc 1 "with --server, a panel this host cannot verify stops --unpin"
+assert_has "…with the way out" "--ca-file quantum-ca.crt"
+assert_true "…and nothing is cleared" "" unpin_not_called
+assert_true "…and nothing is anchored" "" store_clean
+
+store_reset
+rm -f "$unpin_record"
+PANEL_TLS=private ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_record CA_FILE=$PANEL_CA SERVICE_ACTIVE_RC=0" -- \
+    "$unpin_service; agent_unpin"
+assert_rc 0 "a new panel CA given with --ca-file is trusted, then the old authority forgotten"
+assert_true "…the CA is anchored" "" trusted
+assert_has "…the panel is verified" "this host now verifies the panel's certificate"
+assert_same "…then the agent clears the record and the service reconnects" "$unpin_record" \
+    <(printf 'state=%s args=unpin\nservice is-active --quiet gre-agent.service\nservice restart gre-agent.service\n' "$unpin_dir")
+store_reset
+
+rm -f "$unpin_record"
+PANEL_TLS=public ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_record SERVICE_ACTIVE_RC=0" -- \
+    "$unpin_service; agent_unpin"
+assert_rc 0 "a panel behind a domain needs no CA: verified, then forgotten"
+assert_has "…the panel is verified" "certificate is verified on this host"
+assert_true "…the trust store is left alone" "" store_clean
 
 # ===========================================================================
 echo "# the pin itself"
