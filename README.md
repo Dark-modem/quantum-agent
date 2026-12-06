@@ -28,6 +28,15 @@ bash install-agent.sh --server https://<panel-host>/<base> --token <token>
 - `--server` is the Panel's login address without the trailing slash. The
   base path is part of it; a bare host fails at enrollment. A Panel installed
   by IP address includes its port, for example `https://203.0.113.10:7443/<base>`.
+- A Panel installed without a domain serves HTTPS with its **own CA**, and
+  the agent verifies the Panel before it sends anything, so that CA has to be
+  trusted on the agent's server. On the Panel's own server the installer
+  finds it by itself. On any other server copy `/etc/quantum-panel/tls/quantum-ca.crt`
+  there (or download it from the Panel's TLS page) and pass `--ca-file quantum-ca.crt`.
+  The CA is installed into the host trust store as `quantum-panel-ca.crt`
+  only after it is proven to sign this Panel's certificate, and
+  `--uninstall` removes it. Without it the installer stops before the token
+  is used and says so.
 - The token can also be passed with `--token-file FILE` or
   `QUANTUM_ENROLL_TOKEN=...`. Enrollment tokens are single-use.
 - Other options: `--name NAME`, `--role iran|foreign`, `--ssh-port N`,
@@ -53,7 +62,7 @@ Offline: copy a verified release bundle to the server and run the
 
 ```bash
 bash install-agent.sh --upgrade       # newest verified release; config and identity are kept
-bash install-agent.sh --check         # service, enrollment and SSH path
+bash install-agent.sh --check         # service, enrollment and SSH path; with --server also the panel certificate
 bash install-agent.sh --uninstall     # add --purge to delete /etc/quantum-agent as well
 bash install-agent.sh --verify-only   # downloads and verifies only; installs nothing
 ```
