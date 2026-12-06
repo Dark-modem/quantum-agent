@@ -18,9 +18,10 @@
 #      opts into the previous installer's host-wide changes for compatibility:
 #      BBR/fq, conntrack, systemd defaults, low-RAM swap, an SSH fail2ban jail,
 #      unattended-upgrades, irqbalance and the boot-time tuner.
-#   7. requires a working FQDN (A/AAAA checked before prerequisites) and
-#      puts the panel behind a hardened nginx reverse proxy
-#      with a real ACME certificate:
+#   7. needs exactly ONE of the two ways the panel is reached:
+#      --domain FQDN  (A/AAAA checked before prerequisites): the panel sits
+#      behind a hardened nginx reverse proxy with a real ACME certificate
+#      (human order 2026-12-01):
 #        - panel.json bind_host=127.0.0.1 → the panel binds loopback only
 #        - /etc/nginx/sites-available/quantum-panel.conf (+ symlink):
 #          80 → ACME challenge location + 301 https; 443 ssl http2 →
@@ -37,12 +38,25 @@
 #        - TRUSTED_PROXY_IPS=127.0.0.1 via
 #          /etc/systemd/system/quantum-panel.service.d/trusted-proxy.conf
 #        - tagged 80/443 firewall allows (additive, ufw-active only)
-#      nginx is MANDATORY (human order 2026-12-01): the panel binds loopback
-#      only and is never reachable without nginx. Failed issuance is FATAL —
+#      nginx is MANDATORY in domain mode: the panel binds loopback only and
+#      is never reachable without nginx. Failed issuance is FATAL —
 #      the installer rolls its vhost back and leaves the panel closed instead
 #      of exposing it on a self-signed port (self-signed TLS is GONE).
 #      nginx -t gates EVERY change; on failure the installer restores its own
 #      files and leaves the pre-existing nginx config intact.
+#      --ip [IPv4]  (owner's order 2026-12-06): no domain, no nginx — the
+#      panel serves HTTPS itself with a certificate from its own CA
+#      (`quantum-panel tls ip`):
+#        - the certificate carries the server's public IPv4 (taken from the
+#          default route when not given); browsers warn about it once — the
+#          CA file is /etc/quantum-panel/tls/quantum-ca.crt
+#        - HTTPS listens on every interface on <tls-port> (7443); the
+#          cleartext listener stays on 127.0.0.1 (panel.json http_bind_host)
+#        - the login page is verified on the server against the panel's own
+#          CA; a certificate or page failure is FATAL
+#        - tagged <tls-port> firewall allow (additive, ufw-active only)
+#      Re-running with the other mode converges the install to the mode that
+#      run declares; the files of the other mode are left in place.
 #
 #   NOT done here (deliberate — SSH lockout prevention): this installer
 #   never moves the SSH port, never disables password authentication and
@@ -83,8 +97,9 @@
 #        [--version latest|vX.Y.Z] [--email you@example.com]
 #        [--binary FILE [--checksum SHA256]] [--check] [--yes]
 #        [--with-host-tuning] [--uninstall [--purge-ssl]] [--verify-only] [--script-version]
-#   bash install-panel.sh --check-external    # run alone on a separate client; URL on stdin
-#   --domain is REQUIRED for an install: the panel is nginx-only now.
+#   sudo bash install-panel.sh --ip [IPv4] [the same options]   # no domain, no nginx
+#   bash install-panel.sh --check-external    # run alone on a separate client; domain URL on stdin
+#   An install needs exactly one of --domain (nginx + Let's Encrypt) or --ip (no domain).
 #   --no-start cannot complete an install; use --verify-only to check bytes without installing.
 #   The installer has its OWN version (SCRIPT_VERSION), independent of the panel.
 #   --uninstall removes EVERYTHING Quantum owns (binary, unit, config, data,
@@ -92,10 +107,11 @@
 #   KEPT by default (issuance is rate-limited) — --purge-ssl deletes them too.
 #   --purge is a legacy alias of --uninstall.
 #
-#   NO arguments + a terminal (TTY) → the Quantum install and management menu.
-#   --menu explicitly opens it; without a TTY it refuses to start an install.
-#   Other flags run their own action; a flag-less run without a TTY still
-#   defaults to quick install. QUANTUM_FORCE_MENU=1 is for piped-input tests.
+#   NO arguments + a terminal (TTY) → the Quantum install and management menu
+#   ([1] asks first: a domain, or an IP address). --menu explicitly opens it;
+#   without a TTY it refuses to start an install. Other flags run their own
+#   action; a flag-less run without a TTY takes the quick-install path, which
+#   refuses before any step unless --domain or --ip is given.
 ###############################################################################
 set -euo pipefail
 export LC_ALL=C
@@ -105,7 +121,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.9"
+SCRIPT_VERSION="v1.7.10"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -451,6 +467,72 @@ panel_domain_normalize() { # $1 → stdout (normalized); rc 1 = not a plain FQDN
     return 0
 }
 
+# One IPv4 shape for BOTH entry points (--ip flag + interactive menu): a
+# unicast address that is not loopback, unspecified, link-local, multicast or
+# reserved. Private ranges stay allowed (lab and LAN installs).
+panel_ipv4_normalize() { # $1 → stdout (normalized); rc 1 = not a usable IPv4
+    local ip
+    ip="$(printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    trun 5 python3 -I -c '
+import ipaddress, sys
+try:
+    ip = ipaddress.IPv4Address(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast
+        or ip.is_reserved):
+    sys.exit(1)
+print(ip)
+' "$ip" 2>/dev/null
+}
+
+# The server's public IPv4: the source address of the default route, when it
+# is public. Behind NAT it is private, and the operator must pass --ip.
+panel_ip_detect() {
+    local src
+    src="$(trun 10 ip -4 route get 1.1.1.1 2>/dev/null \
+        | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}' || true)"
+    [[ -n "$src" ]] || return 1
+    trun 5 python3 -I -c '
+import ipaddress, sys
+sys.exit(0 if ipaddress.IPv4Address(sys.argv[1]).is_global else 1)
+' "$src" 2>/dev/null || return 1
+    printf '%s' "$src"
+}
+
+# How the INSTALLED panel is reached (for --check, the menu and re-runs):
+# "ip" or "nginx", from the marker a finished install writes. Without the
+# marker (an older install): "ip" when the panel's own CA issued the
+# certificate, "nginx" when the managed site exists, "" when neither.
+panel_install_mode() {
+    local marked=""
+    if [[ -r "${PANEL_DIR}/install-mode" ]]; then
+        marked="$(trun 5 head -n 1 "${PANEL_DIR}/install-mode" 2>/dev/null | tr -d '[:space:]' || true)"
+        case "$marked" in ip|nginx) printf '%s' "$marked"; return 0 ;; esac
+    fi
+    if [[ -f "${PANEL_DIR}/tls/meta.json" ]] && \
+        trun 5 grep -Eq '"source"[[:space:]]*:[[:space:]]*"ip"' "${PANEL_DIR}/tls/meta.json" 2>/dev/null; then
+        printf 'ip'
+    elif [[ -e "$NGINX_SITE" ]]; then
+        printf 'nginx'
+    fi
+    return 0
+}
+
+# The mode that decides what a run verifies and which URL it reports: the
+# one THIS run declares (--ip / --domain, RUN_MODE), else the installed one.
+# A domain run over an IP install must verify nginx, not the old IP listener.
+install_mode() {
+    if [[ ${RUN_MODE:-} == ip || ${RUN_MODE:-} == nginx ]]; then
+        printf '%s' "$RUN_MODE"
+    elif [[ ${IP_MODE:-0} -eq 1 ]]; then
+        printf 'ip'
+    else
+        panel_install_mode
+    fi
+}
+
 # Query both families explicitly. AI_ADDRCONFIG (used by getent ahosts) can
 # hide a stale AAAA record on a server without a configured IPv6 address.
 panel_dns_lookup() { # domain -> one address per line
@@ -652,8 +734,12 @@ DOMAIN="" EMAIL="" WITH_HOST_TUNING=0
 UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0
 MENU_REQUESTED=0 MENU_SSL_DOMAIN=""
 PANEL_BASE=""   # the UI base path the PANEL actually assigned (panel.json)
+# --ip: the panel serves HTTPS itself on <tls-port> with a certificate from
+# its own CA — no domain, no nginx (owner's order 2026-12-06).
+IP_MODE=0 PANEL_IP=""
+RUN_MODE=""     # ip | nginx — set by run_install and --check (see install_mode)
 
-usage() { sed -n '3,102p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,114p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 ORIG_ARGC=$#   # the interactive menu opens ONLY for a flag-less invocation
 while [[ $# -gt 0 ]]; do
@@ -669,6 +755,10 @@ while [[ $# -gt 0 ]]; do
         --binary)         BINARY="${2:-}"; shift 2;;
         --checksum)       CHECKSUM="${2:-}"; shift 2;;
         --domain)         DOMAIN="${2:-}"; shift 2;;
+        --ip)             IP_MODE=1
+                          # An optional value: only a dotted quad is consumed,
+                          # so `--ip --yes` keeps the switch form.
+                          if [[ "${2:-}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then PANEL_IP="$2"; shift 2; else shift; fi;;
         --email)          EMAIL="${2:-}"; shift 2;;
         --menu)           MENU_REQUESTED=1; shift;;
         --no-start)       NO_START=1; shift;;
@@ -695,6 +785,13 @@ COUNT_SET=$(( ${PASSWORD:+1} + ${PASSWORD_FILE:+1} + GENERATE ))
 if [[ -n "$DOMAIN" ]]; then
     DOMAIN="$(panel_domain_normalize "$DOMAIN")" \
         || die "--domain wants a plain FQDN like panel.example.com (got: '$DOMAIN')"
+fi
+if [[ $IP_MODE -eq 1 ]]; then
+    [[ -z "$DOMAIN" ]] || die 'choose one way to reach the panel: --domain <fqdn> (nginx + Let'"'"'s Encrypt) or --ip (no domain)'
+    if [[ -n "$PANEL_IP" ]]; then
+        PANEL_IP="$(panel_ipv4_normalize "$PANEL_IP")" \
+            || die "--ip wants a public IPv4 address like 203.0.113.10 (got: '${PANEL_IP}')"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -901,34 +998,77 @@ UNIT
 # Initial admin credential (never printed by this script)
 # ---------------------------------------------------------------------------
 bind_step() {
-    # nginx-only (human order 2026-12-01 #2): the panel MUST listen on
-    # loopback. Without nginx it is then unreachable by design, never exposed
-    # on a self-signed public port. Re-asserted on every run so an old install
-    # coming from the IP-mode era is closed too.
+    # Domain mode (human order 2026-12-01 #2): the panel MUST listen on
+    # loopback and is reachable only through nginx. IP mode (owner's order
+    # 2026-12-06): the panel serves HTTPS itself on every interface while the
+    # cleartext listener stays on loopback. Re-asserted on every run, so the
+    # install is converged to the mode this run declares.
     if [[ ! -f "${PANEL_DIR}/panel.json" ]]; then
         die "panel.json is missing — the admin credential step did not complete"
     fi
-    have python3 || die "python3 is required to pin the panel to loopback"
-    local cur=""
-    cur="$(GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get("bind_host",""))' 2>/dev/null || true)"
-    if [[ "$cur" == "127.0.0.1" ]]; then
-        vlog "panel.json already binds loopback (127.0.0.1)"
+    have python3 || die "python3 is required to set the panel bind"
+    local mode="${IP_MODE:-0}" want_host want_http cur cur_host cur_http
+    if [[ $mode -eq 1 ]]; then want_host="" want_http="127.0.0.1"; else want_host="127.0.0.1" want_http=""; fi
+    cur="$(GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; c=json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))); print((c.get("bind_host") or "") + " " + (c.get("http_bind_host") or ""))' 2>/dev/null || true)"
+    cur_host="${cur% *}" cur_http="${cur#* }"
+    if [[ "$cur_host" == "$want_host" && ( $mode -eq 0 || "$cur_http" == "$want_http" ) ]]; then
+        vlog "panel.json already binds $([[ $mode -eq 1 ]] && printf 'every interface (HTTPS) and loopback (HTTP)' || printf 'loopback (127.0.0.1)')"
         return 0
     fi
     q_backup_file "${PANEL_DIR}/panel.json"
-    if GRE_PANEL_DIR="$PANEL_DIR" trun 20 python3 - <<'PY' >/dev/null 2>&1; then
+    if GRE_PANEL_DIR="$PANEL_DIR" PD_IP_MODE="$mode" trun 20 python3 - <<'PY' >/dev/null 2>&1; then
 import json, os
 p = os.path.join(os.environ["GRE_PANEL_DIR"], "panel.json")
 cfg = json.load(open(p))
-cfg["bind_host"] = "127.0.0.1"
+if os.environ["PD_IP_MODE"] == "1":
+    # IP mode: HTTPS on every interface; cleartext on loopback only.
+    cfg["bind_host"] = ""
+    cfg["http_bind_host"] = "127.0.0.1"
+else:
+    # Domain mode: loopback only. An http_bind_host left behind by an
+    # IP-mode install is loopback anyway and is left as it is.
+    cfg["bind_host"] = "127.0.0.1"
 json.dump(cfg, open(p, "w"), indent=2)
 PY
         BIND_CHANGED=1
-        vlog "panel.json bind_host=127.0.0.1 — reachable only through nginx"
+        if [[ $mode -eq 1 ]]; then
+            vlog "panel.json: HTTPS on every interface, cleartext HTTP on 127.0.0.1"
+        else
+            vlog "panel.json bind_host=127.0.0.1 — reachable only through nginx"
+        fi
     else
-        die "could not pin the panel to 127.0.0.1 — refusing to leave a public bind (fix panel.json and re-run)"
+        die "could not set the panel bind in panel.json — refusing to leave an unexpected bind (fix panel.json and re-run)"
     fi
     return 0
+}
+
+# IP mode: the panel's own CA signs a certificate that carries the public
+# IPv4 (`quantum-panel tls ip`). The CLI prints the login URL with the
+# private base path — captured and suppressed, like the credential step.
+# start_service hands the tls/ directory to the panel user afterwards.
+ip_tls_step() {
+    [[ -n "${PANEL_IP:-}" ]] || die 'IP mode needs the public IPv4 address of this server'
+    [[ -f "${PANEL_DIR}/panel.json" ]] || die "panel.json is missing — the admin credential step did not complete"
+    local days f rc
+    if [[ "$(panel_tls_meta_value source)" == ip && "$(panel_tls_meta_value domain)" == "$PANEL_IP" && \
+          -s "${PANEL_DIR}/tls/server.crt" && -s "${PANEL_DIR}/tls/server.key" && \
+          -s "${PANEL_DIR}/tls/quantum-ca.crt" ]]; then
+        days="$(cert_days_left "${PANEL_DIR}/tls/server.crt")"
+        if [[ "$days" =~ ^[1-9][0-9]*$ ]] && (( days > 14 )); then
+            vlog "IP certificate for ${PANEL_IP} already present (${days} days left)"
+            return 0
+        fi
+    fi
+    set +e
+    GRE_PANEL_DIR="$PANEL_DIR" trun 30 "$BIN" tls ip "$PANEL_IP" >/dev/null 2>&1
+    rc=$?
+    set -e
+    [[ $rc -eq 0 ]] || die "the panel could not issue its IP certificate for ${PANEL_IP} (exit $rc)"
+    for f in server.crt server.key quantum-ca.crt; do
+        [[ -s "${PANEL_DIR}/tls/$f" ]] || die "the panel reported success but ${PANEL_DIR}/tls/$f is missing"
+    done
+    RESTART_PANEL=1
+    vlog "issued the IP certificate for ${PANEL_IP} with the panel's own CA"
 }
 
 
@@ -981,13 +1121,14 @@ credential_step() {
     # Username/base-path/port are panel.json fields; write the declared ones
     # for a FIRST install (panel.json may not exist before the binary run).
     if [[ -f "${PANEL_DIR}/panel.json" ]] && have python3; then
-        GRE_PANEL_DIR="$PANEL_DIR" trun 20 python3 - "$USERNAME" "$PORT" "$BASE_PATH" "$TLS_PORT" <<'PY' >/dev/null 2>&1 || true
+        GRE_PANEL_DIR="$PANEL_DIR" trun 20 python3 - "$USERNAME" "$PORT" "$BASE_PATH" "$TLS_PORT" "${IP_MODE:-0}" <<'PY' >/dev/null 2>&1 || true
 import json, os, sys
 p = os.path.join(os.environ["GRE_PANEL_DIR"], "panel.json")
 cfg = {}
 if os.path.exists(p):
     cfg = json.load(open(p))
 u, port, tls_port, base = sys.argv[1], int(sys.argv[2]), int(sys.argv[4]), sys.argv[3]
+ip_mode = sys.argv[5] == "1"
 # The binary's own `password` run already wrote port=7777 and a random
 # base_path into panel.json; setdefault() therefore NEVER applied the
 # declared values (--port / --base-path silently ignored, and --domain +
@@ -996,8 +1137,14 @@ u, port, tls_port, base = sys.argv[1], int(sys.argv[2]), int(sys.argv[4]), sys.a
 cfg["username"] = u
 cfg["port"] = port
 cfg["tls_port"] = tls_port
-# nginx-only: never listen on a public interface
-cfg["bind_host"] = "127.0.0.1"
+if ip_mode:
+    # IP mode: the panel serves HTTPS itself on every interface; the
+    # cleartext listener stays on loopback.
+    cfg["bind_host"] = ""
+    cfg["http_bind_host"] = "127.0.0.1"
+else:
+    # Domain mode: never listen on a public interface
+    cfg["bind_host"] = "127.0.0.1"
 if base:
     cfg["base_path"] = base.strip("/")
 json.dump(cfg, open(p, "w"), indent=2)
@@ -1810,7 +1957,12 @@ fw_revoke_ours() {
 }
 
 firewall_step() {
-    # nginx-only: the panel itself is loopback, so ONLY 80/443 are public.
+    # IP mode: the panel serves HTTPS itself, so only its port is public.
+    if [[ ${IP_MODE:-0} -eq 1 ]]; then
+        fw_allow_tag "${TLS_PORT}/tcp" "quantum:installer:panel"
+        return 0
+    fi
+    # Domain mode: the panel itself is loopback, so ONLY 80/443 are public.
     fw_allow_tag "80/tcp" "quantum:installer:panel-http"
     fw_allow_tag "443/tcp" "quantum:installer:panel-https"
     # an old IP-mode install may still have its self-signed port open; close
@@ -1865,6 +2017,11 @@ start_service() {
 }
 
 verify() {
+    # The mode this run declares, or the one the installed panel uses.
+    if [[ "$(install_mode)" == ip ]]; then
+        verify_ip "$@"
+        return $?
+    fi
     local ok=1
     [[ -n "$DOMAIN" ]] || DOMAIN="$(panel_ssl_domain)"
     trun 15 systemctl is-active --quiet quantum-panel.service || { warn "service inactive"; ok=0; }
@@ -1921,8 +2078,76 @@ verify_login() (
     vlog 'verified the complete Quantum login HTML through local HTTPS'
 )
 
+# verify_ip: IP mode — the panel serves TLS itself. Same bar as the domain
+# path: an active service, a listener, and the COMPLETE login page.
+verify_ip() {
+    local ok=1 probe=0 _attempt
+    [[ -n "${PANEL_IP:-}" ]] || PANEL_IP="$(panel_tls_meta_value domain)"
+    if [[ -z "$PANEL_IP" ]]; then
+        warn 'no IP certificate found — the panel is not reachable'
+        return 1
+    fi
+    TLS_PORT="$(panel_json_port tls_port "$TLS_PORT")"
+    trun 15 systemctl is-active --quiet quantum-panel.service || { warn "service inactive"; ok=0; }
+    for _attempt in 1 2 3 4 5; do
+        if trun 6 bash -c "exec 3<>/dev/tcp/127.0.0.1/${TLS_PORT}" 2>/dev/null; then probe=1; break; fi
+        sleep 1
+    done
+    if [[ $probe -eq 0 ]]; then
+        warn "panel HTTPS port ${TLS_PORT} does not answer on loopback yet"
+        ok=0
+    fi
+    verify_login_ip || ok=0
+    [[ $ok -eq 1 ]] || { warn 'VERIFY: problems above'; return 1; }
+    if [[ ${1:-} != --quiet ]]; then report_verified; fi
+}
+
+verify_login_ip() (
+    # Connect on loopback, but validate the certificate against the public IP
+    # in the URL with the panel's own CA — never -k. The private login path
+    # travels on stdin, never in curl's argv.
+    local path="/" body response code content_type
+    read_panel_base || true  # an empty configured base path uses /
+    [[ -n "$PANEL_BASE" ]] && path="/${PANEL_BASE%/}/"
+    if ! have curl; then
+        warn 'curl is required to verify the panel HTTPS endpoint'; return 1
+    fi
+    if [[ -z "${PANEL_IP:-}" || ! "$path" =~ ^[A-Za-z0-9._/-]+$ ]] || \
+        [[ ! -s "${PANEL_DIR}/tls/quantum-ca.crt" ]]; then
+        warn 'HTTPS probe: missing IP address, panel CA or a valid panel login path'; return 1
+    fi
+    body="$(mktemp "$(installer_tmpdir)/quantum-login.XXXXXX")" \
+        || { warn 'could not stage the HTTPS verification response'; return 1; }
+    trap 'rm -f -- "$body"' EXIT
+    if response="$(printf 'url = "https://%s:%s%s"\n' "$PANEL_IP" "$TLS_PORT" "$path" | \
+        trun 15 curl -q --noproxy '*' --proto '=https' --cacert "${PANEL_DIR}/tls/quantum-ca.crt" \
+            --resolve "${PANEL_IP}:${TLS_PORT}:127.0.0.1" \
+            --connect-timeout 5 --max-time 10 --max-filesize 4194304 --config - \
+            -sS -o "$body" -w '%{http_code}\n%{content_type}' 2>/dev/null)"; then
+        code="${response%%$'\n'*}" content_type="${response#*$'\n'}"
+    else
+        warn "panel HTTPS login route failed the TLS/connection check (curl exit $?)"
+        return 1
+    fi
+    if [[ "$code" != 200 ]]; then
+        [[ "$code" =~ ^[0-9]{3}$ ]] || code=unknown
+        warn "panel HTTPS login route returned HTTP $code (expected 200)"
+        return 1
+    fi
+    if ! [[ "${content_type,,}" == text/html || "${content_type,,}" == text/html\;* ]] || \
+        ! panel_login_complete 5 < "$body"; then
+        warn 'panel HTTPS response did not contain complete Quantum login HTML'
+        return 1
+    fi
+    vlog 'verified the complete Quantum login HTML through the panel HTTPS listener (own CA)'
+)
+
 report_verified() {
-    info 'VERIFY: OK (local HTTPS; public ingress not tested)'
+    if [[ "$(install_mode)" == ip ]]; then
+        info "VERIFY: OK (on-server HTTPS with the panel's own CA; public ingress not tested)"
+    else
+        info 'VERIFY: OK (local HTTPS; public ingress not tested)'
+    fi
     print_access_proof
 }
 
@@ -1933,22 +2158,33 @@ print_access_proof() {
     # (a) the real listener lines — the honest proof of the bind
     if have ss; then
         local listeners=""
-        listeners="$(trun 10 ss -tlnp 2>/dev/null | grep -E ":${PORT}|:443" || true)"
+        listeners="$(trun 10 ss -tlnp 2>/dev/null | grep -E ":${PORT}|:443|:${TLS_PORT}" || true)"
         if [[ -n "$listeners" ]]; then
             vlog "listening now (the actual bind):"
             printf '%s\n' "$listeners" | sed 's/^/    /'
         else
-            vlog "no listener on :${PORT}/:443 visible to ss yet"
+            vlog "no listener on :${PORT}/:443/:${TLS_PORT} visible to ss yet"
         fi
     fi
-    # (b) the exact login URL. nginx-only: the panel is loopback, so the
-    # domain is the ONE URL that works — there is no IP/self-signed fallback.
+    # (b) the exact login URL, for the mode this install uses.
     read_panel_base
     local bp="" final_url=""
     [[ -n "$PANEL_BASE" ]] && bp="/${PANEL_BASE#/}"
-    final_url="https://$DOMAIN${bp}/"
-    info "login URL: ${final_url}"
-    info 'Public reachability was not tested. If the browser cannot connect, check public A/AAAA, routing and inbound TCP 80/443 (host/provider firewall).'
+    if [[ "$(install_mode)" == ip ]]; then
+        # IP mode: the panel serves HTTPS itself on its port.
+        [[ -n "${PANEL_IP:-}" ]] || PANEL_IP="$(panel_tls_meta_value domain)"
+        TLS_PORT="$(panel_json_port tls_port "${TLS_PORT:-7443}")"
+        final_url="https://${PANEL_IP}:${TLS_PORT}${bp}/"
+        info "login URL: ${final_url}"
+        info "The certificate comes from the panel's own CA: browsers warn about it once. To trust it, install ${PANEL_DIR}/tls/quantum-ca.crt on your device."
+        info "Public reachability was not tested. If the browser cannot connect, open inbound TCP ${TLS_PORT} (host/provider firewall)."
+    else
+        # Domain mode: the panel is loopback, so the domain is the ONE URL
+        # that works.
+        final_url="https://$DOMAIN${bp}/"
+        info "login URL: ${final_url}"
+        info 'Public reachability was not tested. If the browser cannot connect, check public A/AAAA, routing and inbound TCP 80/443 (host/provider firewall).'
+    fi
     # The random UI base path is a panel security feature — surface it, and
     # park the final URL in a 0600 file next to the initial password so the
     # operator cannot lose it.
@@ -1964,10 +2200,18 @@ print_access_proof() {
 
 check_install() {
     [[ -x "$BIN" ]] || die "not installed: $BIN"
-    # --check may run without --domain: read the one this install already uses
-    [[ -n "$DOMAIN" ]] || DOMAIN="$(panel_ssl_domain)"
-    if [[ -z "$DOMAIN" ]]; then
-        warn "no domain found in the nginx vhost — the panel is not reachable"
+    # --check may run without --domain/--ip: read the mode this install uses
+    local mode
+    mode="$(install_mode)"
+    RUN_MODE="$mode"
+    if [[ "$mode" == ip ]]; then
+        PANEL_IP="$(panel_tls_meta_value domain)"
+        info "IP mode: the panel serves HTTPS itself on port $(panel_json_port tls_port "$TLS_PORT") for ${PANEL_IP:-<unknown address>}"
+    else
+        [[ -n "$DOMAIN" ]] || DOMAIN="$(panel_ssl_domain)"
+        if [[ -z "$DOMAIN" ]]; then
+            warn "no domain found in the nginx vhost — the panel is not reachable"
+        fi
     fi
     trun 10 "$BIN" version 2>/dev/null || true
     trun 15 systemctl is-active quantum-panel.service 2>/dev/null || true
@@ -1976,7 +2220,7 @@ check_install() {
     else
         warn "unit missing or not hardened"
     fi
-    if [[ -e "$NGINX_ENABLED" ]]; then
+    if [[ "$mode" != ip && -e "$NGINX_ENABLED" ]]; then
         info "domain mode: nginx vhost present ($NGINX_ENABLED)"
     fi
     verify
@@ -2029,6 +2273,20 @@ if [[ $VERIFY_ONLY -eq 1 ]]; then verify_binary_only; exit 0; fi   # no root/sys
 # --uninstall: remove ONLY what this installer created. Never touches other
 # software (a Pasarguard node on the same host, Docker, unrelated ufw rules,
 # the operator's own nginx sites).
+# IP mode has no nginx stage to bring the verification tools along: the
+# bind step (python3) and the login verification (curl) need them, so they
+# are made sure of before anything is configured — never found missing
+# after the panel is already installed.
+ip_runtime_step() {
+    local -a missing=()
+    have python3 || missing+=(python3)
+    have curl || missing+=(curl)
+    if (( ${#missing[@]} )); then
+        apt_install --no-install-recommends "${missing[@]}" || die 'IP mode prerequisite installation failed'
+    fi
+    have python3 && have curl || die 'python3 and curl are required for an IP mode install'
+}
+
 # phase 14 prereqs for the panel host: time sync check
 panel_prereq_step() {
     if trun 5 systemctl is-active --quiet chrony 2>/dev/null || trun 5 systemctl is-active --quiet chronyd 2>/dev/null; then
@@ -2186,12 +2444,22 @@ management_cli_step() {
 
 print_final_notes() {
     read_panel_base
-    local bp=""
+    local bp="" ip_mode=0
     [[ -n "$PANEL_BASE" ]] && bp="/${PANEL_BASE#/}"
+    [[ ${IP_MODE:-0} -eq 1 ]] && ip_mode=1
     quantum_fx 1
     print_success
-    info 'On-server HTTPS verified; public ingress not tested. To check from a separate client, run bash install-panel.sh --check-external.'
-    info "done — login: https://$DOMAIN${bp}/"
+    if [[ $ip_mode -eq 1 ]]; then
+        # --check-external requires a publicly trusted certificate; the
+        # panel's own CA is not one.
+        info "On-server HTTPS verified with the panel's own CA; public ingress not tested."
+        info "done — login: https://${PANEL_IP}:${TLS_PORT}${bp}/"
+        info "browsers warn about this certificate once — to trust it, install ${PANEL_DIR}/tls/quantum-ca.crt on your device"
+        info "if the browser cannot connect, open inbound TCP ${TLS_PORT} in the host/provider firewall"
+    else
+        info 'On-server HTTPS verified; public ingress not tested. To check from a separate client, run bash install-panel.sh --check-external.'
+        info "done — login: https://$DOMAIN${bp}/"
+    fi
     info "not applied (your call): SSH keys only, PermitRootLogin no, ufw after the SSH door is proven"
     return 0
 }
@@ -2214,27 +2482,46 @@ run_install() {
         return
     fi
     [[ $NO_START -eq 0 ]] || die '--no-start cannot complete a verified install; use --verify-only to check bytes without installing'
-    # No nginx domain means no public door. Refuse before any install step.
-    if [[ -z "$DOMAIN" ]]; then
-        die "this installer is nginx-only: a domain is required.
-  Run: sudo bash $SCRIPT_NAME --domain panel.example.com
-  (the panel binds loopback and is reachable only through nginx + Let's Encrypt)"
+    local ip_mode=${IP_MODE:-0}
+    if [[ $ip_mode -eq 1 ]]; then RUN_MODE=ip; else RUN_MODE=nginx; fi
+    if [[ $ip_mode -eq 1 ]]; then
+        # IP mode: no DNS and no nginx — but the certificate needs the
+        # server's public IPv4. Refuse before any install step.
+        if [[ -z "${PANEL_IP:-}" ]]; then
+            PANEL_IP="$(panel_ip_detect)" \
+                || die "could not detect a public IPv4 address for this server (NAT?) — run with: sudo bash $SCRIPT_NAME --ip <ADDRESS>"
+        fi
+    else
+        # No domain and no IP mode means no public door. Refuse before any install step.
+        if [[ -z "$DOMAIN" ]]; then
+            die "this installer needs a domain or an IP address.
+  Run: sudo bash $SCRIPT_NAME --domain panel.example.com   (nginx + Let's Encrypt)
+   or: sudo bash $SCRIPT_NAME --ip                          (no domain: the panel serves HTTPS itself)"
+        fi
+        panel_dns_check "$DOMAIN" || die 'domain DNS verification failed — no install steps were started'
     fi
-    panel_dns_check "$DOMAIN" || die 'domain DNS verification failed — no install steps were started'
     start_install_log
     acquire_lock
 
     STEP_TOTAL=$((12 + WITH_HOST_TUNING))
-    info "quantum ${VERSION} · installer ${SCRIPT_VERSION} · domain ${DOMAIN}"
-    # Check the existing nginx layout/conflicts before writing any panel files.
+    if [[ $ip_mode -eq 1 ]]; then
+        info "quantum ${VERSION} · installer ${SCRIPT_VERSION} · IP ${PANEL_IP} (no domain, no nginx)"
+    else
+        info "quantum ${VERSION} · installer ${SCRIPT_VERSION} · domain ${DOMAIN}"
+    fi
     need_systemd
-    step "nginx preflight";          nginx_preflight
+    if [[ $ip_mode -eq 0 ]]; then
+        # Check the existing nginx layout/conflicts before writing any panel files.
+        step "nginx preflight";      nginx_preflight
+    fi
     step "prerequisites";            panel_prereq_step
+    if [[ $ip_mode -eq 1 ]]; then step "IP mode prerequisites"; ip_runtime_step; fi
     step "binary";                   install_binary
     step "console + installer copy"; management_cli_step
     step "service user";             create_user
     step "admin credential";         credential_step
-    step "loopback bind";            bind_step
+    if [[ $ip_mode -eq 1 ]]; then step "public bind"; else step "loopback bind"; fi
+    bind_step
     step "systemd unit";             write_unit
     if [[ $WITH_HOST_TUNING -eq 1 ]]; then
         step "legacy host tuning (explicit opt-in)"; hardening_step
@@ -2242,18 +2529,27 @@ run_install() {
     # Use the panel's configured port rather than assuming the default.
     PORT="$(panel_json_port port "$PORT")"
     TLS_PORT="$(panel_json_port tls_port "$TLS_PORT")"
-    step "nginx + certificate";      domain_step
+    if [[ $ip_mode -eq 1 ]]; then
+        step "IP certificate";       ip_tls_step
+    else
+        step "nginx + certificate";  domain_step
+    fi
     if [[ $UNIT_CHANGED -eq 1 || $DROPIN_CHANGED -eq 1 || $BIND_CHANGED -eq 1 ]]; then
         RESTART_PANEL=1
     fi
     step "service";                  start_service
     step "verify";                   verify --quiet
-    trun 15 systemctl enable nginx >/dev/null 2>&1 || die 'systemctl enable nginx failed'
-    # Commit before cleanup: a partial removal must never be used as a snapshot.
-    local snap="$NGINX_SNAPSHOT"
-    NGINX_SNAPSHOT=""
-    rm -rf -- "$snap" || warn 'could not remove the nginx rollback snapshot'
+    if [[ $ip_mode -eq 0 ]]; then
+        trun 15 systemctl enable nginx >/dev/null 2>&1 || die 'systemctl enable nginx failed'
+        # Commit before cleanup: a partial removal must never be used as a snapshot.
+        local snap="$NGINX_SNAPSHOT"
+        NGINX_SNAPSHOT=""
+        rm -rf -- "$snap" || warn 'could not remove the nginx rollback snapshot'
+    fi
     step "firewall";                 firewall_step
+    # Remember the mode for --check, the menu and later runs (fail-soft).
+    if [[ $ip_mode -eq 1 ]]; then printf 'ip\n' > "${PANEL_DIR}/install-mode" 2>/dev/null || true
+    else printf 'nginx\n' > "${PANEL_DIR}/install-mode" 2>/dev/null || true; fi
     report_verified
     print_final_notes
 }
@@ -2344,6 +2640,43 @@ menu_domain_prompt() { # rc 0 = DOMAIN set; rc 1 = back to the menu
         panel_dns_check "$d" || continue
         DOMAIN="$d"
         info "menu: domain mode selected — ${DOMAIN} (nginx + Let's Encrypt on 443)"
+        return 0
+    done
+}
+
+menu_install_prompt() { # rc 0 = a way to reach the panel is chosen; rc 1 = back
+    local choice
+    menu_read "  reach the panel through [1] a domain (nginx + Let's Encrypt)   [2] an IP address, no domain   (Enter = 1, 0 = back): " \
+        || die 'menu: input ended (EOF) — aborting'
+    choice="${MENU_REPLY:-1}"
+    case "$choice" in
+        1) IP_MODE=0 PANEL_IP=""; menu_domain_prompt ;;
+        2) menu_ip_prompt ;;
+        0) info 'menu: back'; return 1 ;;
+        *) warn "menu: unknown choice '${choice}' — choose a listed mode"; return 1 ;;
+    esac
+}
+
+menu_ip_prompt() { # rc 0 = IP_MODE + PANEL_IP set; rc 1 = back
+    local cand="" ip prompt
+    cand="$(panel_ip_detect)" || cand=""
+    if [[ -n "$cand" ]]; then
+        info "detected public IPv4: $cand"
+        prompt="  server IP [$cand] (Enter = use it, 0 = back): "
+    else
+        prompt='  server IPv4 (the public address of this server; empty or 0 = back): '
+    fi
+    while :; do
+        menu_read "$prompt" || die 'menu: input ended (EOF) — aborting'
+        ip="${MENU_REPLY:-$cand}"
+        if [[ -z "$ip" || "$ip" == 0 ]]; then
+            info 'menu: back'
+            return 1
+        fi
+        ip="$(panel_ipv4_normalize "$ip")" \
+            || { warn 'menu: expected an IPv4 address like 203.0.113.10'; continue; }
+        PANEL_IP="$ip" IP_MODE=1 DOMAIN=""
+        info "menu: IP mode selected — https://${PANEL_IP}:${TLS_PORT} (no domain, no nginx; the panel serves HTTPS itself)"
         return 0
     done
 }
@@ -2479,26 +2812,42 @@ print_panel_status() { # the panel table, in its own section
     fi
     menu_heading "PANEL"
     printf '  %s%-10s%s %s · %s\n' "$c_lbl" "panel" "$c_off" "$verdict" "$detail"
-    # nginx-only: the domain URL is the ONE that works. The legacy
-    # initial-login-url file is only a fallback (a pre-nginx install).
-    local dom="" lbase="" bp=""
+    # The login URL of the mode this install uses. The legacy
+    # initial-login-url file is only a fallback.
+    local dom="" lbase="" bp="" pip="" ipmode=0
+    if [[ "$(panel_install_mode)" == ip ]]; then
+        ipmode=1
+        pip="$(panel_tls_meta_value domain)"
+    fi
     dom="$(panel_ssl_domain)"
     if [[ -r "${PANEL_DIR}/panel.json" ]] && have python3; then
         lbase="$(panel_config_value base_path)"
     fi
     [[ -n "$lbase" ]] && bp="/${lbase#/}"
-    if [[ -n "$dom" ]]; then
+    if [[ $ipmode -eq 1 ]]; then
+        printf '  %s%-10s%s https://%s:%s%s/\n' "$c_lbl" "login" "$c_off" "$pip" "$(panel_json_port tls_port 7443)" "$bp"
+    elif [[ -n "$dom" ]]; then
         printf '  %s%-10s%s https://%s%s/\n' "$c_lbl" "login" "$c_off" "$dom" "$bp"
     elif [[ -r "${PANEL_DIR}/initial-login-url" ]]; then
         line="$(trun 5 head -1 "${PANEL_DIR}/initial-login-url" 2>/dev/null || true)"
         if [[ -n "$line" ]]; then printf '  %s%-10s%s %s\n' "$c_lbl" "login" "$c_off" "$line"; fi
     else
-        printf '  %s%-10s%s not assigned yet — finish the nginx install with [1]\n' "$c_lbl" "login" "$c_off"
+        printf '  %s%-10s%s not assigned yet — finish the install with [1]\n' "$c_lbl" "login" "$c_off"
     fi
-    # nginx-only: a Let's Encrypt certificate is the ONLY certificate this
-    # installer creates or reports (self-signed TLS was removed).
+    # The certificate of that mode: the panel's own CA in IP mode, a
+    # Let's Encrypt certificate behind nginx.
     local pem="" days="" ssl_line=""
-    if [[ -n "$dom" && -s "/etc/letsencrypt/live/$dom/fullchain.pem" ]]; then
+    if [[ $ipmode -eq 1 ]]; then
+        if [[ -s "${PANEL_DIR}/tls/server.crt" ]]; then
+            days="$(cert_days_left "${PANEL_DIR}/tls/server.crt")"
+            if [[ -z "$days" ]]; then ssl_line="panel CA ($pip) · expiry unreadable"
+            elif (( days < 0 )); then ssl_line="panel CA ($pip) · EXPIRED $(( -days )) days ago"
+            else ssl_line="panel CA ($pip) · ${days} days left"
+            fi
+        else
+            ssl_line="panel CA ($pip) · certificate file missing"
+        fi
+    elif [[ -n "$dom" && -s "/etc/letsencrypt/live/$dom/fullchain.pem" ]]; then
         pem="/etc/letsencrypt/live/$dom/fullchain.pem"
         days="$(cert_days_left "$pem")"
         if [[ -z "$days" ]]; then ssl_line="Let's Encrypt ($dom) · expiry unreadable"
@@ -2510,7 +2859,9 @@ print_panel_status() { # the panel table, in its own section
         ssl_line="not issued — the panel stays closed until nginx has a certificate"
     fi
     printf '  %s%-10s%s %s\n' "$c_lbl" "ssl" "$c_off" "$ssl_line"
-    if [[ ! -e "$NGINX_ENABLED" ]]; then
+    if [[ $ipmode -eq 1 ]]; then
+        printf '  %s%-10s%s not used — IP mode (the panel serves HTTPS itself)\n' "$c_lbl" "nginx" "$c_off"
+    elif [[ ! -e "$NGINX_ENABLED" ]]; then
         printf '  %s%-10s%s MISSING — the panel is unreachable by design; choose [1]\n' "$c_lbl" "nginx" "$c_off"
     elif [[ -n "$dom" ]]; then
         printf '  %s%-10s%s configured · %s\n' "$c_lbl" "nginx" "$c_off" "$dom"
@@ -2523,6 +2874,11 @@ print_panel_status() { # the panel table, in its own section
 panel_config_value() { # key -> value from panel.json (empty when unreadable)
     [[ -f "${PANEL_DIR}/panel.json" ]] && have python3 || return 0
     GRE_PANEL_DIR="$PANEL_DIR" PD_KEY="$1" trun 10 python3 -c 'import json,os; c=json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))); print(c.get(os.environ["PD_KEY"]) or "")' 2>/dev/null || true
+}
+
+panel_tls_meta_value() { # key -> value from tls/meta.json (empty when unreadable)
+    [[ -f "${PANEL_DIR}/tls/meta.json" ]] && have python3 || return 0
+    GRE_PANEL_DIR="$PANEL_DIR" TM_KEY="$1" trun 10 python3 -c 'import json,os; m=json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"tls","meta.json"))); print(m.get(os.environ["TM_KEY"]) or "")' 2>/dev/null || true
 }
 
 show_login_details() {
@@ -2545,7 +2901,7 @@ show_login_details() {
         dom="$(panel_ssl_domain)"
         [[ -n "$dom" ]] && url="https://${dom}${bp}/"
     fi
-    [[ -n "$url" ]] || url="(not assigned yet — finish the nginx install with [1])"
+    [[ -n "$url" ]] || url="(not assigned yet — finish the install with [1])"
     if [[ -r "${PANEL_DIR}/initial-admin-password" ]]; then
         pw="$(trun 5 head -1 "${PANEL_DIR}/initial-admin-password" 2>/dev/null || true)"
     fi
@@ -2660,7 +3016,7 @@ run_menu() { # only uninstall returns to the CLI dispatch below
             continue
         fi
         case "$choice" in
-            1) if menu_domain_prompt; then
+            1) if menu_install_prompt; then
                    quantum_wipe
                    menu_run_install
                    menu_draw_main "$source"
@@ -2693,7 +3049,7 @@ if [[ ${ORIG_ARGC} -eq 0 || $MENU_REQUESTED -eq 1 ]]; then
     elif [[ $MENU_REQUESTED -eq 1 ]]; then
         die "--menu requires an interactive terminal — no action taken"
     else
-        info "no TTY — running quick install; use --domain <fqdn> or run in a terminal for the menu"
+        info "no TTY — running quick install; use --domain <fqdn> or --ip, or run in a terminal for the menu"
     fi
 fi
 

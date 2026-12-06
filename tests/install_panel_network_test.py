@@ -57,7 +57,11 @@ fixture_curl() {
     local args="$*" request body=/dev/null
     if [[ "$args" == *'--config -'* ]]; then request=$(cat); else return 88; fi
     printf '%s\n' "$args" > "$ROOT/curl-args"
-    [[ "$request" == 'url = "https://panel.example.test/fixture-login/"' ]] || return 88
+    case "$request" in
+        'url = "https://panel.example.test/fixture-login/"') ;;
+        'url = "https://192.0.2.10:7443/fixture-login/"') ;;
+        *) return 88 ;;
+    esac
     while [[ $# -gt 1 ]]; do
         if [[ "$1" == -o ]]; then body="$2"; break; fi
         shift
@@ -615,6 +619,326 @@ trun() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("checksum verified", result.stdout)
         self.assertNotIn("VERIFY: OK", result.stdout)
+
+    # --- IP mode (owner's order 2026-12-06): no domain, no nginx -------------
+
+    def ip_lifecycle(self, operation="run_install", **env):
+        """run_install in IP mode with the real bind, certificate, verify and firewall code."""
+        text = INSTALLER.read_text(encoding="utf-8")
+        original = self.script
+        self.script = self.script.replace("DOMAIN=panel.example.test\n", 'DOMAIN=""\n', 1)
+        self.script += r'''
+SCRIPT_NAME=install-panel.sh SCRIPT_VERSION=fixture VERSION=fixture
+CHECK_ONLY=0 NO_START="${FIXTURE_NO_START:-0}" EMAIL="" TLS_PORT=7443 PORT=7777 BASE_PATH=""
+WITH_HOST_TUNING="${FIXTURE_TUNING:-0}"
+STEP_TOTAL=11 UNIT_CHANGED=0 DROPIN_CHANGED=0 BIND_CHANGED=0 RESTART_PANEL=0 REPLACED_BINARY=0
+PANEL_USER=quantum-panel
+STATE_DIR="$ROOT/panel-state" UNIT="$ROOT/panel.service"
+IP_MODE="${FIXTURE_IP_MODE:-1}" PANEL_IP="${FIXTURE_PANEL_IP-192.0.2.10}"
+mkdir -p "$PANEL_DIR"
+'''
+        self.script += (section(text, 'QUANTUM_TMPDIR=""', "acquire_lock() {")
+                        + section(text, "q_backup_file() {", "apt_install() {")
+                        + section(text, "write_unit() {", "credential_step() {")
+                        + section(text, "firewall_step() {", "start_service() {")
+                        + section(text, "start_service() {", "check_install() {")
+                        + section(text, "check_install() {", "verify_binary_only() {")
+                        + section(text, "ip_runtime_step() {", "# phase 14 prereqs")
+                        + section(text, "panel_prereq_step() {", "panel_uninstall() {")
+                        + section(text, "run_install() {", "menu_read() {")
+                        + section(text, "panel_json_port() {", "# Arguments")
+                        + section(text, "panel_config_value() {", "show_login_details() {")
+                        + section(text, "cert_days_left() {", "panel_config_value() {"))
+        self.script += r'''
+event() { printf '%s\n' "$*" >> "$ROOT/events"; }
+need_root() { :; }
+need_systemd() { :; }
+start_install_log() { :; }
+acquire_lock() { :; }
+step() { :; }
+install_binary() { event binary; printf '#!/bin/sh\nexit 0\n' > "$BIN"; chmod 700 "$BIN"; }
+management_cli_step() { event console; }
+create_user() { event user; }
+credential_step() {
+    event credential
+    [[ -e "$PANEL_DIR/panel.json" ]] && return 0
+    printf '{"port": 7777, "tls_port": 7443, "base_path": "fixture-login", "bind_host": "", "http_bind_host": "127.0.0.1"}\n' \
+        > "$PANEL_DIR/panel.json"
+}
+hardening_step() { event HOST_TUNING; }
+id() { return 1; } # Never look up or change ownership of a real user.
+sleep() { :; }
+print_final_notes() { printf 'INSTALL_COMPLETE\n'; }
+fw_allow_tag() { event "firewall $1 tag=$2"; }
+nginx_preflight() { event unexpected-nginx; }
+domain_step() { event unexpected-nginx; }
+panel_dns_lookup() { event unexpected-dns; return 1; }
+apt_install() {
+    event "apt $*"
+    local pkg
+    for pkg in "$@"; do [[ "$pkg" == --* ]] || touch "$ROOT/installed-$pkg"; done
+    return "${FIXTURE_APT_RC:-0}"
+}
+have() {
+    local tool
+    [[ -e "$ROOT/installed-$1" ]] && return 0
+    for tool in ${FIXTURE_MISSING:-}; do [[ "$1" == "$tool" ]] && return 1; done
+    [[ "$1" == curl || "$1" == python3 ]]
+}
+trun() {
+    local seconds=$1
+    shift
+    case "$1" in
+        "$BIN") [[ "${2:-}" == tls && "${3:-}" == ip ]] || return 88
+                event "bin ${*:2}"
+                [[ ${FIXTURE_TLS_FAIL:-0} == 0 ]] || return 1
+                mkdir -p "$PANEL_DIR/tls"
+                printf 'fixture certificate\n' > "$PANEL_DIR/tls/server.crt"
+                printf 'fixture key\n' > "$PANEL_DIR/tls/server.key"
+                printf 'fixture ca\n' > "$PANEL_DIR/tls/quantum-ca.crt"
+                [[ ${FIXTURE_TLS_INCOMPLETE:-0} == 0 ]] || rm -f "$PANEL_DIR/tls/server.key"
+                printf '{"domain": "%s", "source": "ip"}\n' "$4" > "$PANEL_DIR/tls/meta.json" ;;
+        ip) [[ -n "${FIXTURE_ROUTE_SRC:-}" ]] || return 1
+            printf '1.1.1.1 via 203.0.113.1 dev eth0 src %s uid 0\n' "$FIXTURE_ROUTE_SRC" ;;
+        hostname) printf '%s\n' "$FIXTURE_HOST" ;;
+        bash) return 0 ;; # TCP probes never execute
+        systemctl) event "$*"
+                   case "$*" in
+                       'systemctl enable --now quantum-panel.service') [[ ${FIXTURE_PANEL_START_FAIL:-none} != enable ]] ;;
+                       'systemctl restart quantum-panel.service') [[ ${FIXTURE_PANEL_START_FAIL:-none} != restart ]] ;;
+                       'systemctl is-active quantum-panel.service') printf 'active\n' ;;
+                       'systemctl is-active --quiet chrony') return 0 ;;
+                       'systemctl is-active --quiet chrony'*|'systemctl is-active --quiet systemd-timesyncd') return 1 ;;
+                       *) return 0 ;;
+                   esac ;;
+        journalctl) return 1 ;; # the test host's journal is not the fixture's
+        curl) shift; fixture_curl "$@" ;;
+        *) timeout "$seconds" "$@" ;;
+    esac
+}
+'''
+        try:
+            return self.run_script(operation, **env)
+        finally:
+            self.script = original
+
+    def assert_ip_install(self, result, address="192.0.2.10"):
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("INSTALL_COMPLETE", result.stdout)
+        events = self.events()
+        for foreign in ("dns", "nginx", "apt ", "certbot", "unexpected", "HOST_TUNING"):
+            self.assertFalse([event for event in events if foreign in event], events)
+        order = ["binary", "console", "user", "credential", f"bin tls ip {address}",
+                 "systemctl enable --now quantum-panel.service",
+                 f"firewall 7443/tcp tag=quantum:installer:panel"]
+        positions = [events.index(event) for event in order]
+        self.assertEqual(positions, sorted(positions), events)
+        return events
+
+    def panel_config(self):
+        return json.loads((self.root / "panel-dir" / "panel.json").read_text())
+
+    def long_lived_ip_certificate(self):
+        tls = self.root / "panel-dir" / "tls"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                        "-nodes", "-days", "800", "-subj", "/CN=192.0.2.10",
+                        "-addext", "subjectAltName=IP:192.0.2.10",
+                        "-keyout", str(tls / "server.key"), "-out", str(tls / "server.crt")],
+                       check=True, timeout=5, capture_output=True, env=self.env)
+
+    def test_ip_install_serves_https_itself_without_nginx(self):
+        result = self.ip_lifecycle()
+        events = self.assert_ip_install(result)
+        self.assertIn("VERIFY: OK (on-server HTTPS with the panel's own CA; public ingress not tested)", result.stdout)
+        self.assertIn("login URL: https://192.0.2.10:7443/fixture-login/", result.stdout)
+        self.assertIn("open inbound TCP 7443", result.stdout)
+        self.assertEqual(events[-1], "firewall 7443/tcp tag=quantum:installer:panel")
+        config = self.panel_config()
+        self.assertEqual((config["bind_host"], config["http_bind_host"]), ("", "127.0.0.1"))
+        self.assertFalse((self.root / "nginx-site").exists())
+        for setting in ("ProtectSystem=strict", "NoNewPrivileges=yes", "ProtectKernelTunables=yes"):
+            self.assertIn(setting, (self.root / "panel.service").read_text())
+        self.assertEqual((self.root / "panel-dir" / "install-mode").read_text(), "ip\n")
+        self.assertEqual((self.root / "panel-dir" / "initial-login-url").read_text(),
+                         "https://192.0.2.10:7443/fixture-login/\n")
+        self.assertEqual(stat.S_IMODE((self.root / "panel-dir" / "initial-login-url").stat().st_mode), 0o600)
+
+    def test_ip_login_probe_trusts_only_the_panel_ca_and_loopback(self):
+        self.assert_ip_install(self.ip_lifecycle())
+        args = (self.root / "curl-args").read_text()
+        self.assertIn(f"--cacert {self.root / 'panel-dir' / 'tls' / 'quantum-ca.crt'}", args)
+        self.assertIn("--resolve 192.0.2.10:7443:127.0.0.1", args)
+        self.assertIn("--noproxy *", args)
+        self.assertIn("--proto =https", args)
+        for unsafe in ("--insecure", " -k ", "fixture-login"):
+            self.assertNotIn(unsafe, args)
+
+    def test_ip_install_converges_a_domain_mode_bind(self):
+        panel_dir = self.root / "panel-dir"
+        panel_dir.mkdir()
+        (panel_dir / "panel.json").write_text(
+            '{"bind_host": "127.0.0.1", "port": 7777, "tls_port": 7443, "base_path": "fixture-login"}\n')
+        events = self.assert_ip_install(self.ip_lifecycle())
+        config = self.panel_config()
+        self.assertEqual((config["bind_host"], config["http_bind_host"]), ("", "127.0.0.1"))
+        # A changed bind restarts the service instead of leaving the old one up.
+        self.assertIn("systemctl restart quantum-panel.service", events)
+
+    def test_bind_step_follows_the_declared_mode_and_is_idempotent(self):
+        panel_dir = self.root / "panel-dir"
+        panel_dir.mkdir()
+        (panel_dir / "panel.json").write_text('{"bind_host": "127.0.0.1", "http_bind_host": "10.9.8.7"}\n')
+        result = self.ip_lifecycle('IP_MODE=1 bind_step; echo "changed=$BIND_CHANGED"; BIND_CHANGED=0; '
+                                   'IP_MODE=1 bind_step; echo "again=$BIND_CHANGED"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("changed=1\n", result.stdout)
+        self.assertIn("again=0\n", result.stdout)
+        config = self.panel_config()
+        self.assertEqual((config["bind_host"], config["http_bind_host"]), ("", "127.0.0.1"))
+        result = self.ip_lifecycle('IP_MODE=0 bind_step; echo "changed=$BIND_CHANGED"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("changed=1\n", result.stdout)
+        # Domain mode: loopback again; the cleartext bind is loopback and stays.
+        config = self.panel_config()
+        self.assertEqual((config["bind_host"], config["http_bind_host"]), ("127.0.0.1", "127.0.0.1"))
+
+    def test_ip_install_refusals(self):
+        cases = (({"FIXTURE_TLS_FAIL": "1"}, "could not issue its IP certificate"),
+                 ({"FIXTURE_TLS_INCOMPLETE": "1"}, "is missing"),
+                 ({"FIXTURE_CURL_RC": "60"}, "TLS/connection check"),
+                 ({"FIXTURE_HTTP": "404"}, "HTTP 404"),
+                 ({"FIXTURE_HTML": "<html><body>Welcome to nginx</body></html>"}, "complete Quantum login HTML"),
+                 ({"FIXTURE_PANEL_START_FAIL": "enable"}, "failed to start or restart"))
+        for setting, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic):
+                result = self.ip_lifecycle(**setting)
+                self.assert_install_refused(result, diagnostic)
+                self.assertFalse([event for event in self.events() if event.startswith("firewall")], self.events())
+                self.assertFalse((self.root / "panel-dir" / "install-mode").exists())
+
+    def test_ip_mode_needs_an_address_it_can_prove(self):
+        result = self.ip_lifecycle(FIXTURE_PANEL_IP="")
+        self.assert_install_refused(result, "could not detect a public IPv4 address")
+        self.assertEqual(self.events(), [])
+        result = self.ip_lifecycle(FIXTURE_PANEL_IP="", FIXTURE_ROUTE_SRC="10.0.0.5")
+        self.assert_install_refused(result, "could not detect a public IPv4 address")
+        for source, detected in (("8.8.4.4", "8.8.4.4"), ("192.0.2.10", ""), ("", "")):
+            with self.subTest(source=source):
+                result = self.ip_lifecycle("panel_ip_detect", FIXTURE_ROUTE_SRC=source)
+                self.assertEqual(result.stdout, detected, result.stderr)
+                self.assertEqual(result.returncode, 0 if detected else 1)
+
+    def test_ip_mode_makes_sure_of_its_tools_before_the_first_install_step(self):
+        result = self.ip_lifecycle(FIXTURE_MISSING="curl")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        events = self.events()
+        self.assertLess(events.index("apt --no-install-recommends curl"), events.index("binary"))
+        before = len(events)
+        # curl was installed a moment ago, so only python3 is missing now — and
+        # a failed install stops the run before the first install step.
+        result = self.ip_lifecycle(FIXTURE_MISSING="curl python3", FIXTURE_APT_RC="1")
+        self.assert_install_refused(result, "IP mode prerequisite installation failed")
+        events = self.events()[before:]
+        self.assertEqual(events, ["systemctl is-active --quiet chrony", "apt --no-install-recommends python3"])
+
+    def test_check_follows_the_installed_ip_mode_without_the_flag(self):
+        self.assert_ip_install(self.ip_lifecycle())
+        result = self.ip_lifecycle("install_binary; CHECK_ONLY=1; run_install", FIXTURE_IP_MODE="0")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("IP mode: the panel serves HTTPS itself on port 7443 for 192.0.2.10", result.stdout)
+        self.assertIn("VERIFY: OK (on-server HTTPS with the panel's own CA; public ingress not tested)", result.stdout)
+        self.assertNotIn("bin tls ip 192.0.2.10", self.events()[-3:])
+        self.assertNotIn("login URL: https://panel.example.test", output)
+
+    def test_ip_certificate_is_not_reissued_while_it_is_valid(self):
+        self.assert_ip_install(self.ip_lifecycle())
+        self.long_lived_ip_certificate()
+        before = len(self.events())
+        events = self.assert_ip_install(self.ip_lifecycle())[before:]
+        self.assertNotIn("bin tls ip 192.0.2.10", events)
+        self.assertNotIn("systemctl restart quantum-panel.service", events)
+
+    def test_status_table_reports_the_ip_mode_install(self):
+        self.assert_ip_install(self.ip_lifecycle())
+        self.long_lived_ip_certificate()
+        result = self.ip_lifecycle('menu_heading() { :; }; panel_ssl_domain() { :; }; print_panel_status')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"login +https://192\.0\.2\.10:7443/fixture-login/")
+        self.assertRegex(result.stdout, r"ssl +panel CA \(192\.0\.2\.10\) · \d+ days left")
+        self.assertIn("not used — IP mode (the panel serves HTTPS itself)", result.stdout)
+        self.assertNotIn("Let's Encrypt", result.stdout)
+
+    def test_completion_notes_ip_mode_name_the_address_and_the_panel_ca(self):
+        text = INSTALLER.read_text(encoding="utf-8")
+        notes = section(text, "print_final_notes() {", "# Persistent log")
+        result = self.run_script('quantum_fx() { :; }; print_success() { :; };\n'
+                                 'IP_MODE=1 PANEL_IP=192.0.2.10 TLS_PORT=7443\n' + notes + '\nprint_final_notes')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("done — login: https://192.0.2.10:7443/fixture-login/", result.stdout)
+        self.assertIn("/tls/quantum-ca.crt", result.stdout)
+        self.assertIn("open inbound TCP 7443", result.stdout)
+        self.assertNotIn("--check-external", result.stdout)
+
+    def test_ip_flag_is_exclusive_and_validated_before_any_download(self):
+        binary = self.root / "candidate"
+        binary.write_bytes(b"offline candidate, never executed")
+        checksum = hashlib.sha256(binary.read_bytes()).hexdigest()
+        tail = ["--verify-only", "--binary", str(binary), "--checksum", checksum]
+        for flags in (["--ip", "192.0.2.10"], ["--ip"], ["--ip", "10.0.0.7"]):
+            with self.subTest(flags=flags):
+                result = subprocess.run(["/bin/bash", str(INSTALLER), *flags, *tail], env=self.env,
+                                        timeout=5, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("checksum verified", result.stdout)
+        for flags, diagnostic in ((["--domain", DOMAIN, "--ip"], "choose one way to reach the panel"),
+                                 (["--ip", "999.1.1.1"], "--ip wants a public IPv4 address"),
+                                 (["--ip", "127.0.0.1"], "--ip wants a public IPv4 address"),
+                                 (["--ip", "0.0.0.0"], "--ip wants a public IPv4 address"),
+                                 (["--ip", "224.0.0.1"], "--ip wants a public IPv4 address")):
+            with self.subTest(flags=flags):
+                result = subprocess.run(["/bin/bash", str(INSTALLER), *flags, *tail], env=self.env,
+                                        timeout=5, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("checksum verified", result.stdout)
+
+    def test_help_prints_the_whole_header_and_nothing_else(self):
+        result = subprocess.run(["/bin/bash", str(INSTALLER), "--help"], env=self.env, timeout=5,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sudo bash install-panel.sh --ip [IPv4] [the same options]", result.stdout)
+        self.assertIn("--domain (nginx + Let's Encrypt) or --ip (no domain)", result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-1],
+                         "  refuses before any step unless --domain or --ip is given.")
+        # The closing rule of the header (and the code after it) stays out.
+        self.assertFalse([line for line in result.stdout.splitlines() if line.startswith("######")],
+                         result.stdout)
+
+    def test_install_without_domain_or_ip_is_refused_before_any_step(self):
+        self.init_frontend()
+        result = self.lifecycle('DOMAIN=""; run_install')
+        self.assert_install_refused(result, "needs a domain or an IP address")
+        self.assertEqual(self.events(), [])
+
+    def test_domain_run_over_an_ip_install_verifies_through_nginx(self):
+        # The installed marker still says "ip": the run declares nginx, and
+        # that is what must be verified — not the old IP listener.
+        self.init_frontend()
+        stale = self.root / "panel-dir" / "tls"
+        stale.mkdir(parents=True)
+        (stale / "meta.json").write_text('{"domain": "192.0.2.10", "source": "ip"}\n')
+        (self.root / "panel-dir" / "install-mode").write_text("ip\n")
+        result = self.lifecycle()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        args = (self.root / "curl-args").read_text()
+        self.assertIn("--resolve panel.example.test:443:127.0.0.1", args)
+        self.assertNotIn("--cacert", args)
+        self.assertNotIn("192.0.2.10:7443", args + result.stdout)
+        self.assertEqual((self.root / "panel-dir" / "install-mode").read_text(), "nginx\n")
+        self.assertIn("VERIFY: OK (local HTTPS; public ingress not tested)", result.stdout)
+        self.assertNotIn("own CA", result.stdout)
 
 
 class ExternalLoginTest(unittest.TestCase):

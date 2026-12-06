@@ -4,6 +4,15 @@ Dev packaging runs on GitHub **pushes to `dev/panel-installer`**, not on local c
 
 Find the download under **Actions → Dev panel installer → the relevant push run → Artifacts**. The ZIP is named `dev-panel-installer-<pushed-sha>-<run-id>-<attempt>` and contains one `dev-<full-commit-sha>/` directory per packaged commit. This is an Actions artifact, not a GitHub Release.
 
+## Ways to install
+
+An install needs exactly one way to reach the panel:
+
+- `--domain <fqdn>`: the panel binds loopback only; nginx with a Let's Encrypt certificate is the public door (ports 80/443).
+- `--ip [IPv4]`: no domain and no nginx. The panel serves HTTPS itself on its TLS port (7443 by default) with a certificate from its own CA (`quantum-panel tls ip`), and the cleartext listener stays on `127.0.0.1`. The installer verifies the complete login page on the server against the panel's own CA and does not test public reachability. Browsers warn about the certificate once; the CA file is `/etc/quantum-panel/tls/quantum-ca.crt`. Without an address, the public IPv4 is taken from the default route; a host behind NAT needs `--ip <address>`.
+
+Giving both is refused. In the menu, `[1]` asks which way first. A later run with the other mode converges the panel bind to that mode and leaves the other mode's files in place. `--check`, the menu status table and "Login details" read the installed mode from `/etc/quantum-panel/install-mode`, falling back to the TLS metadata or the nginx site. `--check-external` applies to the domain mode only, because it needs a publicly trusted certificate.
+
 ## Local fallback and verification
 
 From a checkout containing the tool, use Python 3, Git and Bash (on Windows, use Git Bash and `python` if `python3` is unavailable). Pick the exact commit and a new output directory whose parent already exists:

@@ -24,15 +24,43 @@ def section(text, start, end):
     return text[lo:text.index(end, lo)]
 
 
-class PanelMenuTest(unittest.TestCase):
+class MenuFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="quantum-panel-menu-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TERM": "xterm",
                     "FIXTURE_ROOT": tmp.name, "QUANTUM_INSTALLER_SOURCE": "bundle"}
+        self.cmd = [BASH, str(self.compose("menu.sh", r'''# Overrides for host-only actions (defined after the extracted code).
+show_login_details() { printf 'FIXTURE_LOGIN user=demo\n'; menu_read '  [Enter] back: ' || true; }
+menu_domain_prompt() { DOMAIN=panel.example.test; }
+# The mode question in front of it (domain / IP) is covered by PanelInstallModeTest.
+menu_install_prompt() { menu_domain_prompt; }
+panel_owned_ssl_domain() { printf '%s' "${FIXTURE_SSL:-}"; }
+on_exit() { :; }
+on_interrupt() { exit 130; }
+sleep() { printf 'FIXTURE_DELAY %s\n' "$1"; }
+run_install() {
+    printf 'FIXTURE_INSTALL domain=%s version=%s binary=%s checksum=%s\n' "$DOMAIN" "$VERSION" "$BINARY" "$CHECKSUM"
+    if [[ ${FIXTURE_INSTALL_FAIL:-0} == 1 ]]; then false; fi
+    touch "$BIN"
+    chmod 700 "$BIN"
+    printf 'FIXTURE_INSTALL_COMPLETE\n'
+}
+# Same gate as production: --menu always opens the menu; a flag-less run
+# opens it only when the test drives it (QUANTUM_FORCE_MENU).
+if [[ ${MENU_REQUESTED} -eq 1 ]]; then
+    run_menu
+elif [[ ${ORIG_ARGC} -eq 0 && ${QUANTUM_FORCE_MENU:-0} == 1 ]]; then
+    run_menu
+fi
+printf 'INSTALL_ACTION uninstall=%s ssl=%s domain=%s\n' "$UNINSTALL" "$PURGE_SSL" "$DOMAIN"
+'''))]
+
+    def compose(self, name, overrides):
+        """Production menu code behind a fixture preamble, then the overrides."""
         text = INSTALLER.read_text(encoding="utf-8")
-        fixture = self.root / "menu.sh"
+        fixture = self.root / name
         fixture.write_text(r'''set -euo pipefail
 BIN="$FIXTURE_ROOT/panel"
 UNIT="$FIXTURE_ROOT/panel.service"
@@ -58,6 +86,9 @@ trun() {
         tput) printf '%s\n' "${FIXTURE_COLS:-0}" ;;
         bash) [[ "$3" == "$CONSOLE_BIN" && "$4" == account ]] || die "unexpected fixture command"
               /bin/bash "$3" "$4" ;;
+        ip) [[ -n "${FIXTURE_ROUTE_SRC:-}" ]] || return 1
+            printf '1.1.1.1 via 203.0.113.1 dev eth0 src %s uid 0\n' "$FIXTURE_ROUTE_SRC" ;;
+        python3) shift; command timeout 5 "$@" ;;
         *) printf 'FIXTURE_COMMAND %s\n' "$*" ;;
     esac
 }
@@ -77,36 +108,8 @@ print_panel_status() {
 ''' + section(text, "print_banner() {", "quantum_wipe() {")
           + section(text, "menu_read() {", "menu_domain_prompt() {")
           + section(text, "panel_config_value() {", "# Menu gate:")
-          + r'''# Overrides for host-only actions (defined after the extracted code).
-show_login_details() { printf 'FIXTURE_LOGIN user=demo\n'; menu_read '  [Enter] back: ' || true; }
-menu_domain_prompt() { DOMAIN=panel.example.test; }
-panel_owned_ssl_domain() { printf '%s' "${FIXTURE_SSL:-}"; }
-on_exit() { :; }
-on_interrupt() { exit 130; }
-sleep() { printf 'FIXTURE_DELAY %s\n' "$1"; }
-run_install() {
-    printf 'FIXTURE_INSTALL domain=%s version=%s binary=%s checksum=%s\n' "$DOMAIN" "$VERSION" "$BINARY" "$CHECKSUM"
-    if [[ ${FIXTURE_INSTALL_FAIL:-0} == 1 ]]; then false; fi
-    touch "$BIN"
-    chmod 700 "$BIN"
-    printf 'FIXTURE_INSTALL_COMPLETE\n'
-}
-# Same gate as production: --menu always opens the menu; a flag-less run
-# opens it only when the test drives it (QUANTUM_FORCE_MENU).
-if [[ ${MENU_REQUESTED} -eq 1 ]]; then
-    run_menu
-elif [[ ${ORIG_ARGC} -eq 0 && ${QUANTUM_FORCE_MENU:-0} == 1 ]]; then
-    run_menu
-fi
-printf 'INSTALL_ACTION uninstall=%s ssl=%s domain=%s\n' "$UNINSTALL" "$PURGE_SSL" "$DOMAIN"
-''', encoding="utf-8")
-        self.cmd = [BASH, str(fixture)]
-
-    def installed(self):
-        (self.root / "panel").touch(mode=0o700)
-        console = self.root / "quantum"
-        console.write_text('#!/bin/bash\nprintf "FIXTURE_CONSOLE %s refresh=%s\\n" "$*" "${QUANTUM_NO_SELF_UPDATE:-0}"\nexit "${FIXTURE_CONSOLE_RESULT:-0}"\n')
-        console.chmod(0o700)
+          + overrides, encoding="utf-8")
+        return fixture
 
     def run_headless(self, keys="", **env):
         proc = subprocess.run(self.cmd, input=keys, text=True, capture_output=True,
@@ -145,6 +148,14 @@ printf 'INSTALL_ACTION uninstall=%s ssl=%s domain=%s\n' "$UNINSTALL" "$PURGE_SSL
             os.close(fd)
             if slave is not None:
                 os.close(slave)
+
+
+class PanelMenuTest(MenuFixture):
+    def installed(self):
+        (self.root / "panel").touch(mode=0o700)
+        console = self.root / "quantum"
+        console.write_text('#!/bin/bash\nprintf "FIXTURE_CONSOLE %s refresh=%s\\n" "$*" "${QUANTUM_NO_SELF_UPDATE:-0}"\nexit "${FIXTURE_CONSOLE_RESULT:-0}"\n')
+        console.chmod(0o700)
 
     def test_tty_single_logo_and_versions(self):
         self.installed()
@@ -313,6 +324,41 @@ trun() {
         self.assertEqual(output.count("choose [default 1]"), 2, output)
         self.assertFalse((self.root / "panel").exists())
 
+    def test_menu_install_asks_domain_or_ip_and_installs_the_chosen_mode(self):
+        # The real mode question in front of the real domain prompt; only the
+        # install itself is a recorder.
+        text = INSTALLER.read_text(encoding="utf-8")
+        self.cmd = [BASH, str(self.compose("mode-menu.sh", section(
+            text, "panel_domain_normalize() {", "panel_dns_lookup() {") + section(
+            text, "menu_install_prompt() {", "panel_ssl_domain() {") + r'''
+menu_domain_prompt() { DOMAIN=panel.example.test; }
+show_login_details() { :; }
+panel_owned_ssl_domain() { :; }
+on_exit() { :; }
+on_interrupt() { exit 130; }
+sleep() { :; }
+run_install() {
+    printf 'FIXTURE_INSTALL mode=%s ip=%s domain=%s\n' "$IP_MODE" "$PANEL_IP" "$DOMAIN"
+    touch "$BIN"
+    chmod 700 "$BIN"
+}
+run_menu
+'''))]
+        rc, output = self.run_headless("1\n2\n\n0\n", QUANTUM_FORCE_MENU="1", FIXTURE_ROUTE_SRC="8.8.4.4")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("detected public IPv4: 8.8.4.4", output)
+        self.assertIn("FIXTURE_INSTALL mode=1 ip=8.8.4.4 domain=\n", output)
+        rc, output = self.run_headless("1\n\n0\n", QUANTUM_FORCE_MENU="1", FIXTURE_ROUTE_SRC="8.8.4.4")
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn("detected public IPv4", output)
+        self.assertIn("FIXTURE_INSTALL mode=0 ip= domain=panel.example.test\n", output)
+        for keys in ("1\n0\n0\n", "1\n2\n0\n0\n"):
+            with self.subTest(keys=keys):
+                rc, output = self.run_headless(keys, QUANTUM_FORCE_MENU="1")
+                self.assertEqual(rc, 0, output)
+                self.assertNotIn("FIXTURE_INSTALL", output)
+                self.assertEqual(output.count("menu: back\n"), 1, output)
+
     def test_install_lock_does_not_hide_binary_errors(self):
         text = INSTALLER.read_text(encoding="utf-8")
         acquire_lock = section(text, "acquire_lock() {", "need_root()")
@@ -416,6 +462,94 @@ apt_install certbot
         self.assertNotIn("ACQUIRED", result.stdout)
         self.assertIn("another Quantum installer is running", result.stderr)
         self.assertEqual(lock.stat().st_ino, inode)
+
+
+class PanelInstallModeTest(MenuFixture):
+    """The question in front of the install prompt: a domain, or an IP without one."""
+    prompt = ("  reach the panel through [1] a domain (nginx + Let's Encrypt)   "
+              "[2] an IP address, no domain   (Enter = 1, 0 = back): ")
+
+    def setUp(self):
+        super().setUp()
+        text = INSTALLER.read_text(encoding="utf-8")
+        self.cmd = [BASH, str(self.compose("mode.sh", section(
+            text, "panel_domain_normalize() {", "panel_dns_lookup() {") + section(
+            text, "menu_install_prompt() {", "panel_ssl_domain() {") + r'''
+IP_MODE=0 PANEL_IP="" NGINX_SITE="$FIXTURE_ROOT/nginx-site"
+menu_domain_prompt() { printf 'DOMAIN_PROMPT ip_mode=%s\n' "$IP_MODE"; DOMAIN=panel.example.test; }
+ask() {
+    menu_install_prompt \
+        && printf 'CHOSEN ip_mode=%s ip=%s domain=%s\n' "$IP_MODE" "$PANEL_IP" "$DOMAIN" \
+        || printf 'BACK\n'
+}
+for ((i = 0; i < ${FIXTURE_ASKS:-1}; i++)); do ask; done
+'''))]
+
+    def test_enter_keeps_the_domain_install(self):
+        rc, output = self.run_headless("\n", QUANTUM_FORCE_MENU="1")
+        self.assertEqual(rc, 0, output)
+        self.assertIn(self.prompt, output)
+        self.assertIn("DOMAIN_PROMPT ip_mode=0\n", output)
+        self.assertIn("CHOSEN ip_mode=0 ip= domain=panel.example.test\n", output)
+
+    def test_ip_mode_offers_the_detected_address_and_enter_takes_it(self):
+        rc, output = self.run_headless("2\n\n", QUANTUM_FORCE_MENU="1", FIXTURE_ROUTE_SRC="8.8.4.4")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("detected public IPv4: 8.8.4.4", output)
+        self.assertIn("server IP [8.8.4.4] (Enter = use it, 0 = back): ", output)
+        self.assertIn("CHOSEN ip_mode=1 ip=8.8.4.4 domain=\n", output)
+        self.assertIn("menu: IP mode selected — https://8.8.4.4:7443 "
+                      "(no domain, no nginx; the panel serves HTTPS itself)", output)
+        self.assertNotIn("DOMAIN_PROMPT", output)
+
+    def test_ip_mode_without_a_detection_asks_for_the_address(self):
+        rc, output = self.run_headless("2\n 192.0.2.10 \n", QUANTUM_FORCE_MENU="1")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("server IPv4 (the public address of this server; empty or 0 = back): ", output)
+        self.assertIn("CHOSEN ip_mode=1 ip=192.0.2.10 domain=\n", output)
+
+    def test_a_private_route_address_is_not_offered_as_the_server_ip(self):
+        rc, output = self.run_headless("2\n8.8.4.4\n", QUANTUM_FORCE_MENU="1", FIXTURE_ROUTE_SRC="10.0.0.5")
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn("detected public IPv4", output)
+        self.assertIn("CHOSEN ip_mode=1 ip=8.8.4.4 domain=\n", output)
+
+    def test_ip_mode_rejects_unusable_addresses_and_asks_again(self):
+        rc, output = self.run_headless("2\n999.1.1.1\n127.0.0.1\n0.0.0.0\nexample.com\n8.8.4.4\n",
+                                       QUANTUM_FORCE_MENU="1")
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(output.count("menu: expected an IPv4 address like 203.0.113.10"), 4, output)
+        self.assertIn("CHOSEN ip_mode=1 ip=8.8.4.4 domain=\n", output)
+
+    def test_back_returns_to_the_menu_without_a_choice(self):
+        for keys in ("0\n0\n", "2\n0\n0\n", "2\n\n0\n"):
+            with self.subTest(keys=keys):
+                rc, output = self.run_headless(keys, QUANTUM_FORCE_MENU="1", FIXTURE_ASKS="2")
+                self.assertEqual(rc, 0, output)
+                self.assertEqual(output.count("menu: back\nBACK\n"), 2, output)
+                self.assertNotIn("CHOSEN", output)
+
+    def test_unknown_choice_is_not_a_mode(self):
+        rc, output = self.run_headless("7\n", QUANTUM_FORCE_MENU="1")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("menu: unknown choice '7' — choose a listed mode", output)
+        self.assertIn("BACK\n", output)
+        self.assertNotIn("CHOSEN", output)
+
+    def test_ended_input_aborts_instead_of_guessing(self):
+        for keys in ("", "2\n"):
+            with self.subTest(keys=keys):
+                rc, output = self.run_headless(keys, QUANTUM_FORCE_MENU="1")
+                self.assertEqual(rc, 1, output)
+                self.assertIn("menu: input ended (EOF) — aborting", output)
+                self.assertNotIn("CHOSEN", output)
+
+    def test_a_domain_chosen_after_an_ip_is_a_domain_install(self):
+        rc, output = self.run_headless("2\n192.0.2.10\n1\n\n", QUANTUM_FORCE_MENU="1", FIXTURE_ASKS="2")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("CHOSEN ip_mode=1 ip=192.0.2.10 domain=\n", output)
+        self.assertIn("DOMAIN_PROMPT ip_mode=0\n", output)
+        self.assertIn("CHOSEN ip_mode=0 ip= domain=panel.example.test\n", output)
 
 
 if __name__ == "__main__":
