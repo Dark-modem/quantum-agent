@@ -43,17 +43,22 @@
 #   bash install-agent.sh --server https://<panel-host>[:7443]/<base> \
 #        (--token-file FILE | --token TOKEN | QUANTUM_ENROLL_TOKEN env) \
 #        [--name NAME] [--role iran|foreign] \
-#        [--version latest|vX.Y.Z] [--binary FILE [--checksum SHA256]] \
+#        [--version latest|dev|vX.Y.Z] [--dev] [--binary FILE [--checksum SHA256]] \
 #        [--ca-file FILE] \
 #        [--ssh-port N] [--open PORT[/tcp|/udp]]... [--enable-firewall] \
 #        [--with-fail2ban] [--no-start] [--check] [--yes]
 #        [--upgrade] [--uninstall [--purge]] [--unpin [--server URL] [--ca-file FILE]] \
 #        [--verify-only] [--script-version]
 #
-# Release acquisition (owner's order 2026-12-06: the agent installer is
-# self-sufficient and fully separate from the panel's):
-#   - the newest release of Dark-modem/quantum-panel, pre-releases included
-#     (override: --version vX.Y.Z);
+# Release acquisition (publication rule of 2026-12-06 — three states):
+#   - a plain install takes the version meant to go out: the release marked
+#     Latest, or — until there is one — the newest pre-release of
+#     Dark-modem/quantum-panel. main's latest-release.txt names it and the
+#     release workflow keeps it current; the public feed and then the API
+#     answer when that file is filtered;
+#   - a Dev build is never that version. Its tag is v0.0.0-dev.<date>.<sha>
+#     and every plain probe skips it; --dev (or --version dev) asks for the
+#     newest of them, and --version vX.Y.Z pins one release;
 #   - quantum-bundle-<version>.zip + SHA256SUMS + SHA256SUMS.sig;
 #   - the bundle's sha256 against SHA256SUMS, and SHA256SUMS against the
 #     ed25519 signature with the release key PINNED in this script (a key
@@ -123,7 +128,7 @@ export DEBIAN_FRONTEND=noninteractive
 SCRIPT_NAME="install-agent.sh"
 # The installer's OWN version — independent of the agent release it installs
 # (same contract as install-panel.sh; `--script-version` prints it).
-SCRIPT_VERSION="v1.3.2"
+SCRIPT_VERSION="v1.3.3"
 REPO="Dark-modem/quantum-agent"
 PANEL_REPO="Dark-modem/quantum-panel"   # the release line that ships the signed bundle
 SELF_URL="https://raw.githubusercontent.com/${REPO}/main/install-agent.sh"
@@ -182,7 +187,7 @@ UNINSTALL=0 PURGE=0 UPGRADE=0 UNPIN=0
 STAGED_COPY=""   # internal: the private copy this script was re-run from
 ORIG_ARGS=("$@")
 
-usage() { sed -n '3,117p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,122p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -192,6 +197,7 @@ while [[ $# -gt 0 ]]; do
         --name)          NAME="${2:-}"; shift 2;;
         --role)          ROLE="${2:-}"; shift 2;;
         --version)       VERSION="${2:-}"; shift 2;;
+        --dev)           VERSION="dev"; shift;;   # the newest Dev build (see "Release acquisition")
         --binary)        BINARY="${2:-}"; shift 2;;
         --checksum)      CHECKSUM="${2:-}"; shift 2;;
         --ca-file)       CA_FILE="${2:-}"; shift 2;;
@@ -366,22 +372,32 @@ fetch_binary() { # dest
     have curl || have wget || die "need curl or wget to download the release"
     if [[ "$VERSION" == "latest" ]]; then
         VERSION="$(release_newest)" \
-            || die "cannot resolve the newest release (GitHub unreachable or filtered?) — pass --version vX.Y.Z, or use --binary with --checksum"
+            || die "cannot resolve the version a plain install gets (GitHub unreachable or filtered?) — pass --version vX.Y.Z, or use --binary with --checksum"
+    elif [[ "$VERSION" == "dev" ]]; then
+        VERSION="$(release_newest_dev)" \
+            || die "cannot resolve the newest Dev build (none published yet, or GitHub unreachable or filtered?) — pass --version vX.Y.Z, or use --binary with --checksum"
     fi
     fetch_bundle_binary "$dest"
 }
 
-# release_newest: the newest published release of the panel repository,
-# pre-releases included. Three bounded probes; a filtered one is skipped:
-# the public feed, a version file on raw, then the API. Prints vX.Y.Z, or
-# returns 1 — never a guess.
-release_newest() {
-    local out url probe
-    local -a probes=(
-        "feed|https://github.com/${PANEL_REPO}/releases.atom"
+# release_pick KIND: ask GitHub which tag to install, print it, or return 1
+# — never a guess. KIND "release" is the version a plain install gets; KIND
+# "dev" is the newest Dev build. A Dev build is tagged v0.0.0-dev.<date>.<sha>
+# (publication rule of 2026-12-06) and is never what a plain install takes.
+# Three bounded probes; a filtered one is skipped:
+#   release — the version file on raw (kept by the release workflow at the
+#             version a plain install gets), the public feed, then the API;
+#   dev     — the public feed, then the API.
+# In a feed or an API listing "release" takes the first tag that is not a
+# Dev build, "dev" the first tag that is one.
+release_pick() { # kind
+    local kind="$1" out url probe tag
+    local -a tags probes=(
         "marker|https://raw.githubusercontent.com/${PANEL_REPO}/main/latest-release.txt"
-        "api|https://api.github.com/repos/${PANEL_REPO}/releases?per_page=1"
+        "feed|https://github.com/${PANEL_REPO}/releases.atom"
+        "api|https://api.github.com/repos/${PANEL_REPO}/releases?per_page=30"
     )
+    [[ "$kind" == dev ]] && probes=("${probes[@]:1}")
     for probe in "${probes[@]}"; do
         url="${probe#*|}"
         if have curl; then
@@ -389,15 +405,37 @@ release_newest() {
         else
             out="$(trun 25 wget -qO- --timeout=15 "$url" 2>/dev/null || true)"
         fi
-        case "${probe%%|*}" in
-            feed)   out="$(printf '%s' "$out" | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p' | head -n1)" ;;
-            marker) out="$(printf '%s' "$out" | head -n1 | tr -d ' \r')" ;;
-            api)    out="$(printf '%s' "$out" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)" ;;
-        esac
-        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+        if [[ "${probe%%|*}" == marker ]]; then
+            out="$(printf '%s' "$out" | head -n1 | tr -d ' \r')"
+            if release_tag_ok "$out" && [[ "$out" != *-dev.* ]]; then printf '%s' "$out"; return 0; fi
+            continue
+        fi
+        if [[ "${probe%%|*}" == feed ]]; then
+            mapfile -t tags < <(printf '%s' "$out" | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p')
+        else
+            mapfile -t tags < <(printf '%s' "$out" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        fi
+        for tag in "${tags[@]:-}"; do
+            [[ -n "$tag" ]] && release_tag_ok "$tag" || continue
+            if [[ "$kind" == dev ]]; then
+                [[ "$tag" == *-dev.* ]] || continue
+            else
+                [[ "$tag" != *-dev.* ]] || continue
+            fi
+            printf '%s' "$tag"; return 0
+        done
     done
     return 1
 }
+
+# release_tag_ok TAG: the only shape of a release tag this installer takes
+# from GitHub and puts into a download URL — vX.Y.Z, with or without a
+# pre-release part (v1.0.0, v1.0.0-alpha.30, v0.0.0-dev.<date>.<sha>). An
+# explicit --version is checked more loosely by fetch_bundle_binary.
+release_tag_ok() { [[ "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; }
+
+release_newest() { release_pick release; }
+release_newest_dev() { release_pick dev; }
 
 # bundle_workspace: a private directory with room for the ~24 MB bundle. /tmp
 # is often a small tmpfs, so /var/tmp is preferred when it is writable.
@@ -1120,7 +1158,10 @@ verify_binary_only() {
     have curl || have wget || die "verify-only: need curl/wget (or pass --binary)"
     if [[ "$VERSION" == "latest" ]]; then
         VERSION="$(release_newest)" \
-            || die "verify-only: cannot resolve the newest release (GitHub unreachable or filtered?) — pass --version vX.Y.Z"
+            || die "verify-only: cannot resolve the version a plain install gets (GitHub unreachable or filtered?) — pass --version vX.Y.Z"
+    elif [[ "$VERSION" == "dev" ]]; then
+        VERSION="$(release_newest_dev)" \
+            || die "verify-only: cannot resolve the newest Dev build (none published yet, or GitHub unreachable or filtered?) — pass --version vX.Y.Z"
     fi
     src="$(mktemp -t quantum-verify.XXXXXX)"
     VERIFY_TMP="$src"
