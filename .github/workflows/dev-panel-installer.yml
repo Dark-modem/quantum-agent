@@ -1,0 +1,35 @@
+name: Dev panel installer
+on:
+  push:
+    branches:
+      - dev/panel-installer
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test the Dev packager
+        run: python3 -I -B -m unittest discover -s tests -p test_dev_panel_installer.py -v
+      - name: Package and verify pushed commits
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/dev-panel-installer"
+          python3 -I tools/dev-panel-installer.py build-push --event "$GITHUB_EVENT_PATH" --out "$out"
+          for artifact in "$out"/dev-*; do
+            python3 -I tools/dev-panel-installer.py verify --dir "$artifact"
+          done
+      - name: Upload Dev installer artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dev-panel-installer-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dev-panel-installer/
+          if-no-files-found: error
+          overwrite: false

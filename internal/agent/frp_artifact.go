@@ -154,6 +154,7 @@ func frpEnsureBinary(ctx context.Context, p frpParams) (string, error) {
 	if err := engineWriteCacheMarker(dir, sha256Hex); err != nil {
 		return "", fmt.Errorf("frp: cache marker: %w", err)
 	}
+	frpRememberSelectivePack(ctx, p, body, sha256Hex)
 	return dir, nil
 }
 

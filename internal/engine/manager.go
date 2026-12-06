@@ -33,6 +33,9 @@ type Manager struct {
 	// instances (install on enable); a desired-disabled engine uninstalls
 	// as soon as it is idle.
 	desiredEnabled map[string]bool
+	// desiredInstances counts unique enabled tunnel IDs from the last desired
+	// document, including instances that failed to start.
+	desiredInstances map[string]int
 	// lastEngineError remembers the last install/start failure per
 	// engine (cleared on the next success) for the engine-status report.
 	lastEngineError map[string]string
@@ -122,6 +125,36 @@ func (m *Manager) Instance(id string) (Instance, bool) {
 	return slot.inst, true
 }
 
+// WithSingleRunningEngine serializes a caller's driver-local binary
+// transition against Reconcile. No other tunnel or engine is modified. A
+// failed transition that cannot retain the instance must return keep=false.
+func (m *Manager) WithSingleRunningEngine(engineID string, fn func(Instance, Driver) (keep bool, err error)) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.desiredEnabled[engineID] || m.desiredInstances[engineID] != 1 {
+		return fmt.Errorf("a single enabled instance is required")
+	}
+	var current runSlot
+	found := false
+	for _, slot := range m.running {
+		if BaseEngineID(slot.drv.ID()) != engineID {
+			continue
+		}
+		if found {
+			return fmt.Errorf("multiple managed instances are running")
+		}
+		current, found = slot, true
+	}
+	if !found {
+		return fmt.Errorf("no managed instance is running")
+	}
+	keep, err := fn(current.inst, current.drv)
+	if !keep {
+		delete(m.running, current.inst.TunnelID)
+	}
+	return err
+}
+
 // Reconcile converges to (engines, tunnels). It is safe to call
 // repeatedly with the same desired state (idempotent).
 func (m *Manager) Reconcile(ctx context.Context, engines []EngineSpec, tunnels []TunnelSpec) ReconcileResult {
@@ -181,6 +214,12 @@ func (m *Manager) Reconcile(ctx context.Context, engines []EngineSpec, tunnels [
 	want := map[string]TunnelSpec{}
 	for _, t := range tunnels {
 		want[t.ID] = t
+	}
+	m.desiredInstances = map[string]int{}
+	for _, t := range want {
+		if t.Enabled {
+			m.desiredInstances[BaseEngineID(t.Engine)]++
+		}
 	}
 
 	// 1. Stop tunnels that are gone, disabled, or whose engine is

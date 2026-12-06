@@ -385,6 +385,11 @@ func agentRecordAck(revision string, ack agentAck) {
 // are refused; there is no generic exec surface.
 func agentRunCommand(cmd agentCommand) agentCommandResult {
 	res := agentCommandResult{ID: cmd.ID}
+	// These strongly typed extensions are local to the selective FRP flow;
+	// do not change the generic protocol command allowlist or legacy routes.
+	if cmd.Op == frpSelectiveProbeOp || cmd.Op == frpSelectiveApplyOp {
+		return agentRunSelectiveFRP(cmd, res)
+	}
 	if !agentValidCommands[cmd.Op] {
 		res.Error = "operation not allowed"
 		return res

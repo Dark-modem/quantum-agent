@@ -440,6 +440,7 @@ func (s *agentSession) serve(ctx context.Context) error {
 	s.welcomed = true
 	log.Printf("[agent] connected to %s (controller %s)", agentWSURL(s.ident), w.Server)
 	s.rt.recordWS(true, "")
+	agentUpdateNoteWelcome()
 	close(handshakeDone)
 
 	// Finish whatever the last session left pending and ack it.
@@ -627,13 +628,13 @@ func agentRun() int {
 	}
 	log.Printf("[agent] starting agent %s for %s (v%s)", ident.ID, agentWSURL(ident), panelVersion)
 	agentCurrentIdentity = ident
-	agentUpdateCheckBootRollback() // restore the previous binary after crash-loops
+	agentUpdateCheckBootRollback() // report the independent guard's durable outcome
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	rt := &agentRuntime{ident: ident, start: time.Now()}
 	agentReconcilePending(nil) // self-healing before any controller contact
 	go agentHealthLoop(ctx)
-	go func() { // clear the update rollback journal once the boot is stable
+	go func() { // surface durable update results on subsequent heartbeats
 		for ctx.Err() == nil {
 			agentUpdateClearMarkerIfStable(rt.start)
 			select {
