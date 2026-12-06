@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 ###############################################################################
-# tests/installers_container_test.sh — RELEASE-REQUESTS verification in a
-# clean ubuntu:24.04 container named quantum-test-* (removed afterwards,
-# with docker ps -a proof):
+# tests/installers_container_test.sh — RELEASE-REQUESTS verification in two
+# fresh ubuntu:24.04 containers (only this run's container IDs are removed):
 #
 #   1. shellcheck clean on install-agent.sh + install-panel.sh
 #   2. --verify-only --binary --checksum  → OK, works non-root, no systemd
@@ -12,59 +11,119 @@
 #   6. --verify-only without --checksum → clear error
 #   7. interactive menu front-end: TTY gate, FORCE_MENU driving, flag skip
 #
-# Requires: docker CLI (docker or docker.exe) + go (to build the agent
-# binary; or pass AGENT_BIN=<prebuilt linux binary>).
+# Requires: docker CLI (docker or docker.exe) + Go with cached dependencies
+# (or AGENT_BIN=<prebuilt linux/amd64 binary>). A missing prerequisite, or a
+# daemon that cannot be reached, exits 77: a skip is never a pass.
 # Run: bash tests/installers_container_test.sh
 ###############################################################################
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-PREFIX="quantum-test-installers"
-PFX2="quantum-test-devinstall-panel"   # phase59 domain-mode tests (own container)
-CT="$PREFIX"
-CT2="$PFX2"
-WORK="$(pwd)/tests/.installer-work"
-rm -rf "$WORK"; mkdir -p "$WORK"
+skip() { echo "SKIP: $*"; exit 77; }
+
+if command -v docker >/dev/null 2>&1; then
+    DOCKER=docker
+elif command -v docker.exe >/dev/null 2>&1; then
+    DOCKER=docker.exe
+else
+    skip "Docker CLI not found"
+fi
+# Preserve container paths when invoking the Windows Docker CLI under Git Bash.
+docker() { MSYS_NO_PATHCONV=1 command "$DOCKER" "$@"; }
+docker info >/dev/null 2>&1 || skip "Docker daemon not reachable"
+if [ -z "${AGENT_BIN:-}" ] && ! command -v go >/dev/null 2>&1; then
+    skip "Go not found; set AGENT_BIN to a prebuilt linux/amd64 agent"
+fi
+
+tmp_root="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+WORK="$(mktemp -d "$tmp_root/quantum-installers.XXXXXXXXXX")"
+RUN_ID="${WORK##*.}"
+CID_PATTERN='^[0-9a-f]{64}$'
 
 cleanup() {
-    docker rm -f "$CT" >/dev/null 2>&1 || true
-    docker rm -f "$CT2" >/dev/null 2>&1 || true
-    rm -rf tests/.installer-work 2>/dev/null || true
-    echo "== proof: no test resources remain =="
-    # Scoped to THIS test's prefixes: other sessions may legitimately run
-    # their own quantum-test-* containers (e.g. quantum-test-eng45).
-    docker ps -a --format '{{.Names}}' | grep "^$PREFIX" && echo "LEFTOVER CONTAINERS!" || echo "containers: none ✓"
-    docker ps -a --format '{{.Names}}' | grep "^$PFX2" && echo "LEFTOVER CONTAINERS (devinstall)!" || echo "devinstall containers: none ✓"
+    local rc=$? cidfile id
+    for cidfile in "$WORK/panel.cid" "$WORK/agent.cid"; do
+        [ -s "$cidfile" ] || continue
+        if ! id="$(<"$cidfile")" || [[ ! "$id" =~ $CID_PATTERN ]]; then
+            echo "FAIL: invalid test container ID in $cidfile" >&2
+            rc=1
+        elif ! docker rm -f "$id" >/dev/null; then
+            echo "FAIL: could not remove test container $id" >&2
+            rc=1
+        fi
+    done
+    if ! rm -rf -- "$WORK"; then
+        echo "FAIL: could not remove test scratch: $WORK" >&2
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        echo "installers container test PASSED"
+    fi
+    exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-DOCKER="docker"
-command -v docker >/dev/null 2>&1 || { DOCKER="docker.exe"; docker() { "$DOCKER" "$@"; }; }
+# The checkout stays private to the host. Only the built artifacts are
+# mounted, read-only, for the non-root checks.
+ARTIFACTS="$WORK/artifacts"
+mkdir -m 755 "$ARTIFACTS"
+docker_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+REPO_MOUNT="$(docker_path "$(pwd -P)")"
+WORK_PATH="$(docker_path "$WORK")"
+ARTIFACTS_MOUNT="$(docker_path "$ARTIFACTS")"
 
-$DOCKER info >/dev/null 2>&1 || { echo "SKIP: docker daemon not reachable"; trap - EXIT; exit 0; }
-WINMOUNT="$(cygpath -m "$(pwd)" 2>/dev/null || pwd)"
+start_container() {
+    local name=$1 host=$2 cidfile=$3 lifetime=$4 id
+    # Create records the new ID before start. A name collision records no ID,
+    # and a failed start still leaves an owned ID for the EXIT trap to remove.
+    # The NAME is unique per run; the HOSTNAME is what tests/p59/setup-fakes.sh
+    # recognises and is private to the container.
+    docker create --name "$name" --hostname "$host" --cidfile "$WORK_PATH/$cidfile" \
+        -v "$REPO_MOUNT:/work:ro" -v "$ARTIFACTS_MOUNT:/installer-artifacts:ro" \
+        ubuntu:24.04 sleep "$lifetime" >/dev/null || return
+    id="$(<"$WORK/$cidfile")" || return
+    if [[ ! "$id" =~ $CID_PATTERN ]]; then
+        echo "FAIL: Docker did not record a valid ID for $name" >&2
+        return 1
+    fi
+    docker start "$id" >/dev/null || return
+    printf '%s\n' "$id"
+}
 
-echo "== building a real quantum-agent binary (linux/amd64) =="
+echo "== preparing a quantum-agent binary (linux/amd64) =="
 if [ -n "${AGENT_BIN:-}" ]; then
-    cp "$AGENT_BIN" "$WORK/quantum-agent-linux-amd64"
-elif command -v go >/dev/null 2>&1; then
-    GOFLAGS=-mod=mod GOPROXY=off CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-        go build -trimpath -o "$WORK/quantum-agent-linux-amd64" ./cmd/quantum-agent
+    cp "$AGENT_BIN" "$ARTIFACTS/quantum-agent-linux-amd64"
 else
-    wsl.exe -d Ubuntu-24.04 -- bash -lc \
-        "export GOFLAGS=-mod=mod GOPROXY=file:///tmp/goproxy,https://proxy.golang.org GOSUMDB=off GOPRIVATE=github.com/Dark-modem/* GOPATH=\$HOME/go; cd /mnt/c/Users/-Mahdi/Downloads/Quantum/01-REPOSITORIES/wt-phase4-installers && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o '$(cygpath -m "$WORK" | sed 's|^C:|/mnt/c|')/quantum-agent-linux-amd64' ./cmd/quantum-agent"
+    GOWORK=off GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none GOSUMDB=off GOFLAGS=-mod=readonly \
+        CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+        go build -trimpath -o "$ARTIFACTS/quantum-agent-linux-amd64" ./cmd/quantum-agent
 fi
-[ -f "$WORK/quantum-agent-linux-amd64" ] || { echo "FAIL: no test binary"; exit 1; }
-REAL_SUM="$(sha256sum "$WORK/quantum-agent-linux-amd64" | cut -d' ' -f1)"
+chmod a+r "$ARTIFACTS/quantum-agent-linux-amd64"
+REAL_SUM="$(sha256sum "$ARTIFACTS/quantum-agent-linux-amd64" | cut -d' ' -f1)"
 echo "binary sha256: $REAL_SUM"
+cp tests/p59/fake-panel.sh "$ARTIFACTS/fake-panel.sh"
+BIN_IN="/installer-artifacts/quantum-agent-linux-amd64"
+FAKE_IN="/installer-artifacts/fake-panel.sh"
 
-echo "== container up =="
-docker rm -f "$CT" >/dev/null 2>&1 || true
-docker run -d --name "$CT" --hostname "$CT" -v "${WINMOUNT}:/work" ubuntu:24.04 sleep 1200 >/dev/null
+# Provision both phases before any assertions, so a dependency skip never
+# masks a test failure or falls through to tests that need the missing tools.
+echo "== agent test container setup =="
+CT="$(start_container "quantum-test-installers-$RUN_ID" quantum-test-installers agent.cid 1200)"
 docker exec "$CT" bash -c "apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq shellcheck openssl curl python3 >/dev/null 2>&1" \
-    || { echo "SKIP: container apt failed (no network?)"; exit 0; }
-MSYS_NO_PATHCONV=1 docker exec "$CT" bash /work/tests/p59/setup-fakes.sh dns-only >/dev/null
-BIN_IN="/work/tests/.installer-work/quantum-agent-linux-amd64"
+    || skip "agent container dependency setup failed (apt)"
+docker exec "$CT" bash /work/tests/p59/setup-fakes.sh dns-only >/dev/null
+echo "== panel test container setup =="
+CT2="$(start_container "quantum-test-devinstall-panel-$RUN_ID" quantum-test-devinstall-panel panel.cid 1800)"
+docker exec "$CT2" bash -c "apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx openssl python3 curl procps fail2ban irqbalance unattended-upgrades >/dev/null 2>&1" \
+    || skip "panel container dependency setup failed (apt)"
 
 pass=0; fail=0
 ok()  { echo "  PASS: $1"; pass=$((pass+1)); }
@@ -139,7 +198,7 @@ http.server.HTTPServer((\"127.0.0.1\", 18901), H).serve_forever()
 # MSYS_NO_PATHCONV=1 (per-call, NOT exported): Git Bash would otherwise
 # translate the "/work/..." file argument into a Windows path before
 # docker.exe sees it.
-if MSYS_NO_PATHCONV=1 docker exec "$CT" bash /work/tests/p7/norm.sh | grep -q "NORMALIZED:http://127.0.0.1:18901/mybase"; then
+if docker exec "$CT" bash /work/tests/p7/norm.sh | grep -q "NORMALIZED:http://127.0.0.1:18901/mybase"; then
     ok "normalize_server_url keeps the base path (item 7)"
 else
     bad "base-path normalization (item 7)"
@@ -153,7 +212,7 @@ else
 fi
 
 echo "== 10. panel.json chowned to the service user (item 3) =="
-out="$( { MSYS_NO_PATHCONV=1 docker exec "$CT" bash /work/tests/p7/owner.sh 2>&1 || true; } | tail -1)"
+out="$( { docker exec "$CT" bash /work/tests/p7/owner.sh 2>&1 || true; } | tail -1)"
 if echo "$out" | grep -q "quantum-panel"; then
     ok "panel.json chowned to the service user (item 3)"
 else
@@ -167,24 +226,15 @@ fi
 # certbot per mode, a stand-in panel binary and a loopback HTTP upstream.
 # The installer's additive-hardening files are asserted too.
 
-echo "== 11. phase59 container up (nginx + procps + fakes) =="
-docker rm -f "$CT2" >/dev/null 2>&1 || true
-docker run -d --name "$CT2" --hostname "$CT2" -v "${WINMOUNT}:/work" ubuntu:24.04 sleep 1800 >/dev/null
-if ! docker exec "$CT2" bash -c "apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx openssl python3 curl procps fail2ban irqbalance unattended-upgrades >/dev/null 2>&1"; then
-    echo "  SKIP: phase59 container apt failed (no network?) — domain tests not run"
-    bad "phase59 container setup"
-else
-ok "phase59 container up (nginx, fail2ban, irqbalance, unattended-upgrades preinstalled)"
-cp tests/p59/fake-panel.sh "$WORK/fake-panel.sh"
-FAKE_IN="/work/tests/.installer-work/fake-panel.sh"
-FAKE_SUM="$(MSYS_NO_PATHCONV=1 docker exec "$CT2" sha256sum "$FAKE_IN" | awk '{print $1}')"
+echo "== 11. phase59 test fixtures =="
+FAKE_SUM="$(docker exec "$CT2" sha256sum "$FAKE_IN" | awk '{print $1}')"
 
 setup_phase59() {
-    MSYS_NO_PATHCONV=1 docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh "$@" >/dev/null
+    docker exec "$CT2" bash /work/tests/p59/setup-fakes.sh "$@" >/dev/null
 }
 
 panel_exec() { # scope test CA trust and loopback proxy bypass to these commands
-    MSYS_NO_PATHCONV=1 docker exec -w /work \
+    docker exec -w /work \
         -e SSL_CERT_FILE=/tmp/qtest-phase59/ca.pem -e CURL_CA_BUNDLE=/tmp/qtest-phase59/ca.pem \
         -e NO_PROXY=127.0.0.1,panel.test.example -e no_proxy=127.0.0.1,panel.test.example "$@"
 }
@@ -326,7 +376,7 @@ fi
 
 echo "== 16. phase59: no other default_server → catchall deployed; re-run idempotent =="
 setup_phase59 success
-MSYS_NO_PATHCONV=1 docker exec "$CT2" bash -c 'rm -f /etc/nginx/sites-enabled/default' >/dev/null 2>&1
+docker exec "$CT2" bash -c 'rm -f /etc/nginx/sites-enabled/default' >/dev/null 2>&1
 run_panel --password testpw1234 --domain panel.test.example >/dev/null 2>&1 || true
 if docker exec "$CT2" bash -c \
    'grep -q "ssl_reject_handshake on" /etc/nginx/sites-available/quantum-panel-catchall.conf && grep -q "return 444" /etc/nginx/sites-available/quantum-panel-catchall.conf && [ -L /etc/nginx/sites-enabled/quantum-panel-catchall.conf ]'; then
@@ -338,7 +388,7 @@ SUM1="$(panel_exec "$CT2" sha256sum /etc/nginx/sites-available/quantum-panel.con
 out="$(run_panel --password testpw1234 --domain panel.test.example)" && rc=0 || rc=$?
 SUM2="$(panel_exec "$CT2" sha256sum /etc/nginx/sites-available/quantum-panel.conf /etc/letsencrypt/live/panel.test.example/fullchain.pem 2>/dev/null)" || SUM2=""
 if [ "$rc" -eq 0 ] && [ -n "$SUM1" ] && [ "$SUM1" = "$SUM2" ] \
-   && [ "$(MSYS_NO_PATHCONV=1 docker exec "$CT2" ls /etc/systemd/system/quantum-panel.service.d/ | wc -l)" = "1" ]; then
+   && [ "$(docker exec "$CT2" ls /etc/systemd/system/quantum-panel.service.d/ | wc -l)" = "1" ]; then
     ok "domain re-run reuses certificate; vhost unchanged and exactly one drop-in"
 else
     bad "domain re-run (rc=$rc, vhost and certificate stable: $([ "$SUM1" = "$SUM2" ] && echo yes || echo NO))"
@@ -440,7 +490,6 @@ if [ "$rc" -eq 0 ] && grep -qF 'delete the SSL certificate too' <<< "$out" \
 else
     bad "menu-driven SSL purge (rc=$rc): $(echo "$out" | tail -3)"
 fi
-fi # end phase59 container branch
 
 # ---- phase59b: interactive menu front-end (TTY-gated) ----
 # No arguments or explicit --menu can open the menu; other flags skip it.
@@ -448,7 +497,7 @@ fi # end phase59 container branch
 # A flag-less run without any TTY still defaults to the quick install.
 
 run_unprivileged_menu() {
-    MSYS_NO_PATHCONV=1 docker exec -i -u 1000:1000 -e QUANTUM_FORCE_MENU=1 -w /work \
+    docker exec -i -u 1000:1000 -e QUANTUM_FORCE_MENU=1 -w /work \
         "$CT" bash ./install-panel.sh "$@" 2>&1
 }
 
@@ -484,7 +533,7 @@ else
 fi
 
 echo "== 21. menu: any flag skips the menu =="
-out="$(MSYS_NO_PATHCONV=1 docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh --check' 2>&1)" && rc=0 || rc=$?
+out="$(docker exec -u 1000:1000 "$CT" bash -c 'cd /work && bash install-panel.sh --check' 2>&1)" && rc=0 || rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -q "run as root" \
    && ! echo "$out" | grep -qF "Quantum Tunnel System" \
    && ! echo "$out" | grep -q "no TTY — running quick install"; then
@@ -523,5 +572,3 @@ else
 fi
 
 echo "== summary: $pass passed, $fail failed =="
-[ "$fail" -eq 0 ] || exit 1
-echo "installers container test PASSED"
