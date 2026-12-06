@@ -29,7 +29,18 @@ import (
 const selectiveFixtureID = "agt_012345abcdef"
 
 func selectiveFixtureIdentity() (agentIdentity, bool) {
-	return agentIdentity{ID: selectiveFixtureID, Key: "synthetic-only", Server: "https://panel.test", TLSPin: strings.Repeat("a", 64)}, true
+	return agentIdentity{ID: selectiveFixtureID, Key: "synthetic-only", Server: "https://panel.test"}, true
+}
+
+// selectiveFixturePins records a controller certificate authority for the
+// fixture identity, as the run loop does after its first verified connection
+// (the selective FRP path needs one and never records it itself). It writes
+// into the current state dir: call withTempConfig first.
+func selectiveFixturePins(t *testing.T) {
+	t.Helper()
+	if err := agentSaveControllerPins(agentControllerPins{Origin: "https://panel.test", SPKIs: []string{strings.Repeat("a", 64)}}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // selectiveFixtureShell returns the bytes of a shell that keeps running after
@@ -66,6 +77,8 @@ func selectiveFixtureShell(t *testing.T, stdin *os.File) []byte {
 }
 
 func TestSelectiveFRPUnknownRuntimeIsStaged(t *testing.T) {
+	withTempConfig(t)
+	selectiveFixturePins(t)
 	oldIdentity := frpLoadIdentity
 	frpLoadIdentity = selectiveFixtureIdentity
 	t.Cleanup(func() { frpLoadIdentity = oldIdentity })
@@ -122,6 +135,7 @@ func TestSelectiveFRPManagedChildActivationAndRollback(t *testing.T) {
 		t.Skip("selective FRP requires Linux amd64 or arm64")
 	}
 	withTempConfig(t)
+	selectiveFixturePins(t)
 	ctx := context.Background()
 	// These are synthetic executable bytes, not FRP. The launch, PIDs,
 	// /proc/<pid>/exe, stop, and failed exec are real, without any network.

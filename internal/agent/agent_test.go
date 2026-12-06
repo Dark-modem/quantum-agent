@@ -3,21 +3,20 @@ package agent
 // Unit tests for the agent runtime: revision rules, desired-state
 // application (hub/node), the command allowlist (injection-safe), lifecycle
 // independence from the Matrix units, health/traffic parsing, node
-// detection, TLS pinning, enrollment and the status CLI.
-// The runtime/protocol tests live in agent_run_test.go.
+// detection, enrollment and the status CLI.
+// The runtime/protocol tests live in agent_run_test.go, the controller
+// certificate pins in controller_tls_test.go.
 
 import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -824,48 +823,6 @@ func TestAgentNodeDetect(t *testing.T) {
 	agentDockerPS.set(func() (string, error) { return "", errors.New("docker gone") })
 	if d := agentDetectNode(); d.Detected {
 		t.Fatalf("errors must mean detected=false: %+v", d)
-	}
-}
-
-// TestAgentTLSPinTOFU covers the trust-on-first-use pin store and mismatch.
-func TestAgentTLSPinTOFU(t *testing.T) {
-	agentLab(t)
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "controller"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin := agentSPKIPin(cert)
-	if len(pin) != 64 {
-		t.Fatalf("pin %q is not a sha256 hex", pin)
-	}
-	ident := agentIdentity{ID: "agt_pin", Key: "k"}
-	if err := agentCheckTLSPin(&ident, pin); err != nil {
-		t.Fatal(err)
-	}
-	if ident.TLSPin != pin {
-		t.Fatal("first connect must store the pin")
-	}
-	saved, ok := agentLoadIdentity()
-	if !ok || saved.TLSPin != pin {
-		t.Fatalf("pin not persisted: %+v ok=%v", saved, ok)
-	}
-	err = agentCheckTLSPin(&ident, strings.Repeat("f", 64))
-	if err == nil || !strings.Contains(err.Error(), "MITM") {
-		t.Fatalf("pin mismatch must abort loudly, got %v", err)
 	}
 }
 

@@ -9,6 +9,7 @@ package agent
 // Layout of the agent files:
 //
 //	agent.go            CLI dispatch, runtime/reconnect loop, WS session
+//	controller_tls.go   controller certificate verification + the authority pins
 //	agent_state.go      agent.json + agent-state.json persistence
 //	agent_matrix_local.go  desired-state application + allowlisted commands
 //	agent_health.go     rolling 60s tunnel health window
@@ -18,10 +19,6 @@ package agent
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -107,33 +104,6 @@ func agentWSURL(ident agentIdentity) string {
 	return u
 }
 
-// agentSPKIPin is the TOFU pin of a leaf certificate: SHA-256 over the DER
-// SubjectPublicKeyInfo (same shape as the peer-link pin in peer.go).
-func agentSPKIPin(cert *x509.Certificate) string {
-	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	return hex.EncodeToString(sum[:])
-}
-
-// agentCheckTLSPin applies trust-on-first-use to the controller certificate:
-// the first successful connect stores the pin in agent.json; any later
-// mismatch aborts with a loud error (possible MITM).
-func agentCheckTLSPin(ident *agentIdentity, got string) error {
-	if got == "" {
-		return nil
-	}
-	if ident.TLSPin == "" {
-		ident.TLSPin = got
-		if err := agentSaveIdentity(*ident); err != nil {
-			log.Printf("[agent] cannot persist controller TLS pin: %v", err)
-		}
-		return nil
-	}
-	if !strings.EqualFold(ident.TLSPin, got) {
-		return fmt.Errorf("controller TLS certificate changed: pinned %s, got %s (possible MITM — refusing to connect; verify the controller and clear tls_pin in agent.json to re-pin)", ident.TLSPin, got)
-	}
-	return nil
-}
-
 // agentPanelReadLimit caps one inbound panel frame (phase-21 ingest
 // audit): the panel channel previously had no read limit, so a hostile
 // panel could stream an unbounded "desired"/"command" frame and exhaust
@@ -142,26 +112,25 @@ func agentCheckTLSPin(ident *agentIdentity, got string) error {
 const agentPanelReadLimit = 8 << 20
 
 // dialAgentWS dials <server><base_path>/api/agent/ws with the agent auth
-// headers, using standard certificate verification plus TOFU pinning of the
-// leaf certificate as extra defense (the controller may terminate TLS itself
-// or behind nginx with real certificates).
+// headers. The controller's certificate chain is verified and its recorded
+// certificate authority checked INSIDE the TLS handshake (see
+// controller_tls.go), so those headers — the agent's credentials — are
+// never sent to a controller that fails either.
 func dialAgentWS(ident agentIdentity) (agentWS, error) {
+	tlsConfig, _, err := agentControllerTLS(ident.Server)
+	if err != nil {
+		return nil, err
+	}
 	hdr := http.Header{}
 	hdr.Set(agentIDHeader, ident.ID)
 	hdr.Set(agentKeyHeader, ident.Key)
 	d := &websocket.Dialer{
 		HandshakeTimeout: agentDialTimeout,
-		TLSClientConfig:  &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:  tlsConfig,
 	}
-	ws, resp, err := d.Dial(agentWSURL(ident), hdr)
+	ws, _, err := d.Dial(agentWSURL(ident), hdr)
 	if err != nil {
 		return nil, err
-	}
-	if resp != nil && resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
-		if err := agentCheckTLSPin(&ident, agentSPKIPin(resp.TLS.PeerCertificates[0])); err != nil {
-			_ = ws.Close()
-			return nil, err
-		}
 	}
 	// Fail-safe against oversized panel frames (agentPanelReadLimit). The
 	// dial returns the concrete *websocket.Conn (the agentWS interface
@@ -793,6 +762,8 @@ func agentCmd(args []string) int {
 		return agentInstall()
 	case "uninstall":
 		return agentUninstall()
+	case "unpin":
+		return agentUnpinCmd()
 	case "status":
 		return agentStatusCmd()
 	case "--help", "-h", "help":
@@ -811,6 +782,7 @@ func agentUsage() {
   run                                                     run the agent daemon
   install                                                 install and start the systemd unit
   uninstall                                               stop and remove the systemd unit
+  unpin                                                   forget the recorded controller certificate authority
   status                                                  print the current agent state as JSON
 `)
 }
@@ -834,6 +806,9 @@ func agentStatusCmd() int {
 		"applied_revision": st.AppliedRevision,
 		"pending_desired":  st.Desired != nil && st.DesiredStatus == "pending",
 		"matrix":           agentMatrixStatuses(false),
+		// The recorded controller certificate authority (none before the
+		// first verified connection).
+		"controller_tls_pins": agentControllerPinsSummary(),
 	}
 	if st.Desired != nil {
 		out["desired_revision"] = st.Desired.Revision

@@ -3,8 +3,6 @@ package agent
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/subtle"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -91,22 +89,17 @@ func frpSelectiveEndpoint(ident agentIdentity, candidate string) (string, error)
 
 func frpFetchSelectivePack(ctx context.Context, ident agentIdentity, candidate, grant string) ([]byte, error) {
 	u, err := frpSelectiveEndpoint(ident, candidate)
-	if err != nil || !frpSelectiveSHA.MatchString(ident.TLSPin) || !frpSelectiveSHA.MatchString(grant) ||
+	// The same verification as the run loop's connection, and only with a
+	// recorded controller certificate authority: no first-use recording here.
+	tlsConfig, pinned, tlsErr := agentControllerTLS(ident.Server)
+	if err != nil || tlsErr != nil || tlsConfig == nil || !pinned || !frpSelectiveSHA.MatchString(grant) ||
 		!frpSelectiveID.MatchString(ident.ID) || ident.Key == "" {
 		return nil, errors.New("enrolled FRP artifact transport is unavailable")
 	}
-	// Verify the enrolled TLS SPKI *before* HTTP can send credentials. No
-	// proxy, redirects, TOFU enrollment, or unpinned alternative origin.
-	transport := &http.Transport{DisableCompression: true, TLSClientConfig: &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		VerifyConnection: func(cs tls.ConnectionState) error {
-			if len(cs.VerifiedChains) == 0 || len(cs.PeerCertificates) == 0 ||
-				subtle.ConstantTimeCompare([]byte(agentSPKIPin(cs.PeerCertificates[0])), []byte(ident.TLSPin)) != 1 {
-				return errors.New("controller TLS pin does not match enrollment")
-			}
-			return nil
-		},
-	}}
+	// The controller's certificate authority is verified inside the TLS
+	// handshake, before HTTP can send credentials. No proxy, redirects, or
+	// unpinned alternative origin.
+	transport := &http.Transport{DisableCompression: true, TLSClientConfig: tlsConfig}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -175,7 +168,7 @@ func agentRunSelectiveFRP(cmd agentCommand, res agentCommandResult) agentCommand
 	}
 	ident, ok := frpLoadIdentity()
 	if !ok || !frpSelectivePlatform() || out.Arch != runtime.GOARCH || ident.ID != out.AgentID ||
-		!frpSelectiveSHA.MatchString(ident.TLSPin) || ident.Key == "" {
+		!agentControllerPinned(ident.Server) || ident.Key == "" {
 		return finish("unsupported selective FRP target or enrolled TLS pin unavailable")
 	}
 	if _, err := frpSelectiveEndpoint(ident, strings.Repeat("0", 64)); err != nil {
