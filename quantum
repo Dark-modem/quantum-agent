@@ -4,7 +4,9 @@
 # The interactive management menu belongs to install-panel.sh.
 #
 # Menu and upgrade invocations normally refresh the console and stored
-# installer from the newest release (checksum-verified, atomically installed).
+# installer from the version a plain install gets — the release marked
+# Latest, or the newest pre-release until there is one; never a Dev build
+# (checksum-verified, atomically installed).
 # Read-only and credential actions never refresh. QUANTUM_NO_SELF_UPDATE=1
 # also skips both refreshes for callers that manage their own updates.
 ###############################################################################
@@ -81,31 +83,46 @@ fetch() { # url dest
     else return 1; fi
 }
 
-release_tag() { # newest tag INCLUDING pre-releases; feed -> raw -> API
-    local out
-    if have curl; then
-        # The feed/raw first: a filtered network can cache api.github.com and
-        # return an older tag (seen: alpha.22 while alpha.23 was current).
-        out="$(trun 10 curl -fsSL --connect-timeout 8 --retry 0 "https://github.com/${REPO}/releases.atom" 2>/dev/null \
-            | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p' | head -n1 || true)"
-        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-        out="$(trun 8 curl -fsSL --connect-timeout 8 --retry 0 "https://raw.githubusercontent.com/${REPO}/main/latest-release.txt" 2>/dev/null \
-            | head -n1 | tr -d ' \r' || true)"
-        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-        out="$(trun 8 curl -fsSL --connect-timeout 8 --retry 0 "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
-            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
-        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-    elif have wget; then
-        out="$(trun 10 wget -qO- "https://github.com/${REPO}/releases.atom" 2>/dev/null \
-            | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p' | head -n1 || true)"
-        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-        out="$(trun 8 wget -qO- "https://raw.githubusercontent.com/${REPO}/main/latest-release.txt" 2>/dev/null \
-            | head -n1 | tr -d ' \r' || true)"
-        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-        out="$(trun 8 wget -qO- "https://api.github.com/repos/${REPO}/releases?per_page=1" 2>/dev/null \
-            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1 || true)"
-        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
-    fi
+release_tag() { # the version a plain install gets: raw -> feed -> API
+    # Publication rule of 2026-12-06: that is the release marked Latest, or —
+    # until there is one — the newest pre-release. The version file on raw
+    # names it (the release workflow keeps it current). The API comes last:
+    # a filtered network can cache it and return an older tag (seen:
+    # alpha.22 while alpha.23 was current). A Dev build (tag
+    # v0.0.0-dev.<date>.<sha>) is never the answer. Only vX.Y.Z with an
+    # optional pre-release part is believed.
+    local out url probe tag
+    local -a tags probes=(
+        "marker|https://raw.githubusercontent.com/${REPO}/main/latest-release.txt"
+        "feed|https://github.com/${REPO}/releases.atom"
+        "api|https://api.github.com/repos/${REPO}/releases?per_page=30"
+    )
+    have curl || have wget || return 1
+    for probe in "${probes[@]}"; do
+        url="${probe#*|}"
+        if have curl; then
+            out="$(trun 12 curl -fsSL --connect-timeout 8 --retry 0 "$url" 2>/dev/null || true)"
+        else
+            out="$(trun 12 wget -qO- --timeout=10 "$url" 2>/dev/null || true)"
+        fi
+        if [[ "${probe%%|*}" == marker ]]; then
+            out="$(printf '%s' "$out" | head -n1 | tr -d ' \r')"
+            if [[ "$out" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ && "$out" != *-dev.* ]]; then
+                printf '%s' "$out"; return 0
+            fi
+            continue
+        fi
+        if [[ "${probe%%|*}" == feed ]]; then
+            mapfile -t tags < <(printf '%s' "$out" | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p')
+        else
+            mapfile -t tags < <(printf '%s' "$out" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+        fi
+        for tag in "${tags[@]:-}"; do
+            [[ -n "$tag" ]] || continue
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ && "$tag" != *-dev.* ]] || continue
+            printf '%s' "$tag"; return 0
+        done
+    done
     return 1
 }
 

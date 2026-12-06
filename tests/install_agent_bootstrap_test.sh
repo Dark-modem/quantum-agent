@@ -170,7 +170,7 @@ cat > "$ORIGIN/releases.atom" <<FEED
 <link rel="alternate" type="text/html" href="https://github.com/fixture/panel/releases/tag/v9.0.0-fixture"/></entry>
 </feed>
 FEED
-printf 'v9.0.0-fixture\n' > "$ORIGIN/latest-release.txt"      # an OLDER stable tag
+printf '%s\n' "$VER" > "$ORIGIN/latest-release.txt"      # names the version a plain install gets
 printf '[\n  {\n    "tag_name": "%s",\n    "prerelease": true\n  }\n]\n' "$VER" > "$ORIGIN/releases"
 
 # A variant origin: the release files fresh from the fixture, ready for a
@@ -214,7 +214,8 @@ fn() { # name — one function of the script under test
     awk -v n="$1" '$0 ~ "^" n "\\(\\) *\\{" { p = 1 }
         p { print; if ($0 ~ /^}/ || $0 ~ /^[a-z_]+\(\) *\{.*\}[ \t]*$/) p = 0 }' "$UNDER"
 }
-for f in info warn die have trun download cleanup arch_tag release_newest bundle_workspace \
+for f in info warn die have trun download cleanup arch_tag release_newest release_newest_dev release_pick release_tag_ok \
+         bundle_workspace \
          bundle_unpacker bundle_member bundle_verify fetch_bundle_binary fetch_binary install_binary \
          panel_tls_probe panel_tls panel_untrusted_help panel_ca_store panel_ca_refresh \
          panel_ca_trust panel_ca_step panel_ca_untrust enroll normalize_server_url agent_unpin; do
@@ -259,14 +260,18 @@ assert_no_leftovers() {
 }
 
 # ===========================================================================
+# Publication rule of 2026-12-06: the version file names the version a plain
+# install gets; the feed and the API are its fallbacks.
 echo "# release resolution"
-lib_run -- 'release_newest'
-assert_rc 0 "the feed answers → its newest tag"; assert_has "…a pre-release is not skipped" "$VER"
-lib_run FAIL_URLS=releases.atom -- 'release_newest'
-assert_rc 0 "a filtered feed → the raw marker"; assert_has "…which is used as it is" "v9.0.0-fixture"
-lib_run "FAIL_URLS=releases.atom latest-release.txt" -- 'release_newest'
-assert_has "feed and marker filtered → the API" "$VER"
-lib_run "FAIL_URLS=releases.atom latest-release.txt api.github.com" -- 'release_newest'
+OLDER="$(variant version-file-names-another-release)"
+printf 'v9.0.0-fixture\n' > "$OLDER/latest-release.txt"
+lib_run "ORIGIN=$OLDER" -- 'release_newest'
+assert_rc 0 "the version file answers → its tag"; assert_has "…which is used as it is" "v9.0.0-fixture"
+lib_run "ORIGIN=$OLDER" FAIL_URLS=latest-release.txt -- 'release_newest'
+assert_rc 0 "a filtered version file → the feed"; assert_has "…whose newest tag is a pre-release, not skipped" "$VER"
+lib_run "ORIGIN=$OLDER" "FAIL_URLS=latest-release.txt releases.atom" -- 'release_newest'
+assert_has "version file and feed filtered → the API" "$VER"
+lib_run "ORIGIN=$OLDER" "FAIL_URLS=latest-release.txt releases.atom api.github.com" -- 'release_newest'
 assert_rc 1 "all three probes filtered → no version, no guess"
 
 echo "# signed-bundle chain"
@@ -396,7 +401,7 @@ SERVER_ARGS=(--server https://panel.example.test/base)
 
 OUTPUT="$(bash "$UNDER" --script-version 2>&1)"; RC=$?
 assert_rc 0 "--script-version exits 0"
-assert_has "…and names itself and its version" "install-agent.sh v1.3.2"
+assert_has "…and names itself and its version" "install-agent.sh v1.3.3"
 OUTPUT="$(bash "$UNDER" --help 2>&1)"; RC=$?
 assert_rc 0 "--help exits 0"
 assert_has "…shows the one-liner" \

@@ -42,10 +42,14 @@ bash install-agent.sh --server https://<panel-host>/<base> --token <token>
 - Other options: `--name NAME`, `--role iran|foreign`, `--ssh-port N`,
   `--open PORT/tcp` (or `/udp`, may be repeated), `--enable-firewall`,
   `--with-fail2ban` and `--no-start`.
-- `--version vX.Y.Z` installs one exact release instead of the newest.
+- `--version vX.Y.Z` installs one exact release. `--dev` (or `--version dev`)
+  installs the newest Dev build — for a test server only.
 
-The script needs nothing else. It resolves the newest release of the Panel
-repository (pre-releases included) and verifies the signed bundle before
+The script needs nothing else. A plain install takes the version meant to go
+out: the release marked **Latest**, or — until there is one — the newest
+pre-release of the Panel repository. It never takes a Dev build. The version
+file on the `main` branch names that version; the public feed and then the
+API answer when that file is filtered. It verifies the signed bundle before
 anything is installed: the bundle's sha256, the ed25519 signature of
 `SHA256SUMS` against the release key pinned in the script, and the agent
 binary against the bundle's own checksums. A bad hash or signature stops the
@@ -61,7 +65,7 @@ Offline: copy a verified release bundle to the server and run the
 ## Upgrade, check, uninstall
 
 ```bash
-bash install-agent.sh --upgrade       # newest verified release; config and identity are kept
+bash install-agent.sh --upgrade       # the version a plain install gets; config and identity are kept
 bash install-agent.sh --check         # service, enrollment and SSH path; with --server also the panel certificate
 bash install-agent.sh --uninstall     # add --purge to delete /etc/quantum-agent as well
 bash install-agent.sh --verify-only   # downloads and verifies only; installs nothing
