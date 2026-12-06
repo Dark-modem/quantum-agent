@@ -7,10 +7,13 @@
 #     SHA256SUMS against the key PINNED in the script, then the agent binary
 #     against the bundle's own checksums.txt;
 #   - the sudo re-run from a real copy of the script (never the pipe that
-#     $0 is under `bash <(curl …)`).
-# curl, wget and sudo are mocks on PATH. A fresh ed25519 key signs a fresh
-# fixture bundle, and the copy of the script under test has that test key
-# pinned. Everything else is the real script.
+#     $0 is under `bash <(curl …)`);
+#   - the panel's certificate: a panel installed without a domain carries
+#     one from its own CA, and the installer makes the host trust that CA
+#     before anything is enrolled — only a CA proven to sign this panel.
+# curl, wget, sudo and the trust-store tools are mocks on PATH. A fresh
+# ed25519 key signs a fresh fixture bundle, and the copy of the script under
+# test has that test key pinned. Everything else is the real script.
 # Run: bash tests/install_agent_bootstrap_test.sh
 set -euo pipefail
 export LC_ALL=C
@@ -43,10 +46,20 @@ cat > "$MOCK/bin/curl" <<'MOCK'
 #!/usr/bin/env bash
 # mock curl: answers from $ORIGIN by the basename of the URL; a URL that
 # contains a word of $FAIL_URLS fails like a filtered network.
-url="" out=""
+# A panel's enroll endpoint stands in for a TLS server whose certificate is
+# $PANEL_TLS:
+#   public   verified by every host (a panel behind a domain)
+#   private  signed by the panel's own CA ($PANEL_CA): verified with -k,
+#            with --cacert of that CA, or once it is in the trust store
+#            ($TRUSTED, which the update-ca-certificates mock maintains)
+#   mismatch issued for another address: never verified, whatever the CA
+url="" out="" fmt="" insecure=0 cacert=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -o|--retry|--connect-timeout|--max-time) [[ "$1" == -o ]] && out="$2"; shift 2 ;;
+        --cacert) cacert="$2"; shift 2 ;;
+        -w) fmt="$2"; shift 2 ;;
+        -k|-sk|-ks) insecure=1; shift ;;
         http*) url="$1"; shift ;;
         *) shift ;;
     esac
@@ -55,6 +68,30 @@ printf '%s\n' "$url" >> "$LOG"
 for word in ${FAIL_URLS:-}; do
     if [[ "$url" == *"$word"* ]]; then exit 22; fi
 done
+if [[ "$url" == */api/agent/enroll ]]; then
+    case "${PANEL_TLS:-public}" in
+        private)
+            if [[ $insecure -eq 0 ]]; then
+                verified=0
+                # shellcheck disable=SC2310  (a missing $PANEL_CA must not abort)
+                [[ -n "$cacert" ]] && cmp -s -- "$cacert" "$PANEL_CA" 2>/dev/null && verified=1
+                for t in "${TRUSTED:-/nonexistent}"/*; do
+                    [[ -f "$t" ]] && cmp -s -- "$t" "$PANEL_CA" 2>/dev/null && verified=1
+                done
+                if [[ $verified -eq 0 ]]; then
+                    echo "curl: (60) SSL certificate problem: unable to get local issuer certificate" >&2
+                    exit 60
+                fi
+            fi ;;
+        mismatch)
+            if [[ $insecure -eq 0 ]]; then
+                echo "curl: (60) SSL: certificate subject name '192.0.2.10' does not match target host name 'panel.example.test'" >&2
+                exit 60
+            fi ;;
+    esac
+    [[ -n "$fmt" ]] && printf '%s' 401
+    exit 0
+fi
 f="$ORIGIN/$(basename "${url%%\?*}")"
 [[ -f "$f" ]] || exit 22
 if [[ -n "$out" ]]; then cp -- "$f" "$out"; else cat -- "$f"; fi
@@ -72,6 +109,26 @@ cat > "$MOCK/bin/sudo" <<'MOCK'
 printf '%s\n' "$@" > "$SUDO_LOG"
 if [[ "${2:-}" == bash && -f "${3:-}" ]]; then cp -- "$3" "$SUDO_COPY"; fi
 exit "${SUDO_RC:-0}"
+MOCK
+cat > "$MOCK/bin/update-ca-certificates" <<'MOCK'
+#!/usr/bin/env bash
+# mock update-ca-certificates (Debian family): the trust store is $TRUSTED;
+# a refresh makes it hold exactly the anchors of $CA_ANCHOR_DIR.
+# CA_REFRESH_RC makes the refresh fail.
+rc="${CA_REFRESH_RC:-0}"; [[ "$rc" -eq 0 ]] || exit "$rc"
+mkdir -p "$TRUSTED"; rm -f -- "$TRUSTED"/*
+for f in "${CA_ANCHOR_DIR:-/nonexistent}"/*.crt; do [[ -f "$f" ]] && cp -- "$f" "$TRUSTED/"; done
+exit 0
+MOCK
+cat > "$MOCK/bin/update-ca-trust" <<'MOCK'
+#!/usr/bin/env bash
+# mock update-ca-trust (RHEL family): the same store, anchors of
+# $CA_ANCHOR_RHEL_DIR. Only `extract` is ever expected.
+[[ "${1:-}" == extract ]] || { echo "update-ca-trust without extract" >&2; exit 2; }
+rc="${CA_REFRESH_RC:-0}"; [[ "$rc" -eq 0 ]] || exit "$rc"
+mkdir -p "$TRUSTED"; rm -f -- "$TRUSTED"/*
+for f in "${CA_ANCHOR_RHEL_DIR:-/nonexistent}"/*.crt; do [[ -f "$f" ]] && cp -- "$f" "$TRUSTED/"; done
+exit 0
 MOCK
 chmod 700 "$MOCK/bin/"*
 
@@ -128,6 +185,19 @@ relist() { # variant dir — a fresh SHA256SUMS for the variant's bundle, re-sig
     openssl pkeyutl -sign -rawin -inkey "$REL/key.pem" -in "$1/SHA256SUMS" -out "$1/SHA256SUMS.sig"
 }
 
+# --- fixture CAs: the panel's own CA, another one, and a file that is none --
+CADIR="$WORK/ca"; mkdir -p "$CADIR/anchors" "$CADIR/anchors-rhel"
+TRUSTED="$CADIR/trusted"; export TRUSTED
+fixture_ca() { # out file — a minimal self-signed CA, valid for two days
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$1.key" -out "$1" \
+        -subj "/O=Fixture/CN=$(basename "$1")" -days 2 -addext "basicConstraints=critical,CA:TRUE" \
+        -addext "keyUsage=critical,keyCertSign,digitalSignature" 2>/dev/null
+}
+fixture_ca "$CADIR/quantum-ca.crt"
+fixture_ca "$CADIR/other-ca.crt"
+printf 'not a certificate\n' > "$CADIR/not-a-cert.pem"
+PANEL_CA="$CADIR/quantum-ca.crt"; export PANEL_CA
+
 # --- the script under test: the test key pinned, EUID controllable ---------
 TESTKEY_B64="$(awk 'NR == 2' "$REL/signing-public.pem")"
 UNDER="$WORK/install-agent.sh"
@@ -143,7 +213,9 @@ fn() { # name — one function of the script under test
         p { print; if ($0 ~ /^}/ || $0 ~ /^[a-z_]+\(\) *\{.*\}[ \t]*$/) p = 0 }' "$UNDER"
 }
 for f in info warn die have trun download cleanup arch_tag release_newest bundle_workspace \
-         bundle_unpacker bundle_member bundle_verify fetch_bundle_binary fetch_binary; do
+         bundle_unpacker bundle_member bundle_verify fetch_bundle_binary fetch_binary install_binary \
+         panel_tls_probe panel_tls panel_untrusted_help panel_ca_store panel_ca_refresh \
+         panel_ca_trust panel_ca_step panel_ca_untrust enroll; do
     fn "$f" >> "$LIB"
 done
 PREAMBLE="$WORK/preamble.sh"
@@ -154,6 +226,7 @@ PANEL_REPO='fixture/panel'
 LOG_TAG='quantum-install-agent'
 SIGNING_KEY="\$(cat '$REL/signing-public.pem')"
 VERSION='$VER' BINARY='' CHECKSUM='' FETCH_WORK='' VERIFY_TMP='' STAGED_COPY=''
+CA_ANCHOR_NAME='quantum-panel-ca.crt'
 trap cleanup EXIT
 PRE
 lib_run() { # [NAME=value…] -- operation — the real functions; sets OUTPUT and RC
@@ -202,7 +275,12 @@ assert_same "…the bundle's own amd64 agent, byte for byte" "$dest" "$REL/tree/
 assert_has "…and every link of the chain is reported" "ed25519 signature against the pinned release key"
 assert_no_leftovers "no work directory stays behind after a good fetch"
 
-v="$(variant bad-hash)"; sed -i 's/^[0-9a-f]/f/' "$v/SHA256SUMS"
+v="$(variant bad-hash)"
+# The first digit becomes its opposite: replacing it with a fixed digit left
+# the file unchanged whenever the fresh bundle's hash already began with it.
+first="$(cut -c1 "$v/SHA256SUMS")"; [[ "$first" == 0 ]] && repl=1 || repl=0
+sed -i "s/^[0-9a-f]/$repl/" "$v/SHA256SUMS"
+[[ "$(cut -c1 "$v/SHA256SUMS")" == "$repl" && "$first" != "$repl" ]] || { echo "bad-hash variant did not change"; exit 1; }
 rm -f "$dest"; lib_run "ORIGIN=$v" -- "arch_tag() { printf amd64; }; fetch_bundle_binary '$dest'"
 assert_rc 1 "an altered SHA256SUMS (bundle hash mismatch) is fatal"; assert_has "…and says so" "bundle sha256 MISMATCH"
 assert_true "…nothing is written" "" dest_absent
@@ -315,11 +393,12 @@ SERVER_ARGS=(--server https://panel.example.test/base)
 
 OUTPUT="$(bash "$UNDER" --script-version 2>&1)"; RC=$?
 assert_rc 0 "--script-version exits 0"
-assert_has "…and names itself and its version" "install-agent.sh v1.3.0"
+assert_has "…and names itself and its version" "install-agent.sh v1.3.1"
 OUTPUT="$(bash "$UNDER" --help 2>&1)"; RC=$?
 assert_rc 0 "--help exits 0"
 assert_has "…shows the one-liner" \
     "bash <(curl -fsSL https://raw.githubusercontent.com/Dark-modem/quantum-agent/main/install-agent.sh)"
+assert_has "…and --ca-file for panels installed without a domain" "[--ca-file FILE]"
 assert_true "…and ends with the last line of its header" "$OUTPUT" help_ends_cleanly
 
 run "" -- --verify-only
@@ -387,6 +466,155 @@ assert_rc 1 "--staged-copy refuses a directory this installer did not stage"
 assert_has "…and says so" "refusing --staged-copy"
 assert_true "…and leaves it untouched" "" foreign_dir_untouched
 assert_no_leftovers "nothing stays behind after the whole run"
+
+ca_file_absolute() { [[ "$(tr '\n' '|' < "$SUDO_LOG")" == *"|--ca-file|$PWD/quantum-ca.crt|" ]]; }
+ca_file_kept()       { [[ "$(tr '\n' '|' < "$SUDO_LOG")" == *"|--ca-file|$PANEL_CA|"* ]]; }
+run "" -- "${SERVER_ARGS[@]}" --token tok-fixture --ca-file quantum-ca.crt
+assert_rc 0 "a relative --ca-file is accepted"
+assert_true "…and handed to the privileged re-run as an absolute path" \
+    "$(tr '\n' '|' < "$SUDO_LOG")" ca_file_absolute
+run "" -- "${SERVER_ARGS[@]}" --token tok-fixture --ca-file "$PANEL_CA"
+assert_true "an absolute --ca-file is handed over unchanged" "$(tr '\n' '|' < "$SUDO_LOG")" ca_file_kept
+assert_no_leftovers "…and still nothing stays behind"
+
+# ===========================================================================
+echo "# the panel's certificate"
+ca_op() { # [VAR=value…] -- operation — the CA functions against the panel model.
+          # The variables panel_ca_step reads come from the environment here,
+          # so a case can set any of them; PANEL_TLS/PANEL_CA feed the mocks.
+    local assigns=""
+    if [[ "${1:-}" != -- ]]; then assigns="$1"; shift; fi
+    [[ "${1:-}" == -- ]] && shift
+    local -a envs=("PANEL_TLS=${PANEL_TLS:-public}" "PANEL_CA=$PANEL_CA" \
+        "SERVER=https://panel.example.test/base" "CA_FILE=" "LOCAL_PANEL_CA=/nonexistent/quantum-ca.crt" \
+        "CA_ANCHOR_DIR=$CADIR/anchors" "CA_ANCHOR_RHEL_DIR=$CADIR/anchors-rhel" "CA_STORE_TOOL=" "CA_STORE_DIR=")
+    local a
+    for a in $assigns; do envs+=("$a"); done
+    lib_run "${envs[@]}" -- "$1"
+}
+store_clean() { [[ -z "$(find "$CADIR/anchors" "$CADIR/anchors-rhel" "$TRUSTED" -mindepth 1 2>/dev/null)" ]]; }
+debian_anchor_absent() { [[ ! -e "$CADIR/anchors/quantum-panel-ca.crt" ]]; }
+default_ca_path()    { grep -q '^LOCAL_PANEL_CA="/etc/quantum-panel/tls/quantum-ca.crt"$' "$SCRIPT"; }
+other_ca_not_anchored() { # no file of the store equals the other CA
+    local f
+    for f in "$CADIR"/anchors/* "$CADIR"/anchors-rhel/* "$TRUSTED"/*; do
+        [[ -f "$f" ]] && cmp -s -- "$f" "$CADIR/other-ca.crt" && return 1
+    done
+    return 0
+}
+trusted() { # 0 when the trust store holds the panel's CA
+    local t; for t in "$TRUSTED"/*; do [[ -f "$t" ]] && cmp -s -- "$t" "$PANEL_CA" && return 0; done
+    return 1
+}
+store_reset() { rm -rf "$CADIR/anchors" "$CADIR/anchors-rhel" "$TRUSTED"; mkdir -p "$CADIR/anchors" "$CADIR/anchors-rhel" "$TRUSTED"; }
+store_reset
+PANEL_TLS=public ca_op -- 'panel_ca_step'
+assert_rc 0 "a panel behind a domain (public certificate) needs no CA"
+assert_has "…and the installer says the certificate is verified" "certificate is verified on this host"
+assert_true "…and the trust store is left alone" "" store_clean
+
+PANEL_TLS=private ca_op -- 'panel_ca_step'
+assert_rc 1 "a panel with its own CA stops the installer when this host has no copy of it"
+assert_has "…with curl's reason" "unable to get local issuer certificate"
+assert_has "…and the exact way out" "--ca-file quantum-ca.crt"
+assert_has "…and where the file is on the panel's server" "on the panel server:  cat /nonexistent/quantum-ca.crt"
+assert_true "…whose default is the panel's real path" "" default_ca_path
+assert_lacks "…and no token was enrolled" "enrolled with"
+assert_true "…and the trust store is untouched" "" store_clean
+
+PANEL_TLS=private ca_op "LOCAL_PANEL_CA=$PANEL_CA" -- 'panel_ca_step'
+assert_rc 0 "on the panel's own server the installer uses the panel's CA by itself"
+assert_has "…and says so" "the panel is installed on this host — using its own CA"
+assert_same "…and anchors exactly that CA" "$CADIR/anchors/quantum-panel-ca.crt" "$PANEL_CA"
+assert_true "…and the host trust store holds it" "" trusted
+PANEL_TLS=private ca_op "LOCAL_PANEL_CA=$PANEL_CA" -- 'panel_ca_step'
+assert_rc 0 "a second run finds the certificate verified"
+assert_lacks "…and installs nothing again" "installed as"
+
+store_reset
+PANEL_TLS=private ca_op "CA_FILE=$PANEL_CA" -- 'panel_ca_step'
+assert_rc 0 "--ca-file with the panel's CA makes the host trust it"
+assert_same "…and anchors that file, nothing else" "$CADIR/anchors/quantum-panel-ca.crt" "$PANEL_CA"
+PANEL_TLS=public ca_op "CA_FILE=$CADIR/other-ca.crt" -- 'panel_ca_step'
+assert_rc 0 "an already verified panel ignores --ca-file"
+assert_true "…and that other CA is never anchored" "" other_ca_not_anchored
+
+store_reset
+PANEL_TLS=private ca_op "CA_FILE=$CADIR/other-ca.crt" -- 'panel_ca_step'
+assert_rc 1 "a CA that did not sign the panel's certificate is refused"
+assert_has "…and says so" "is not the CA that signed the certificate"
+assert_true "…and is never anchored" "" store_clean
+PANEL_TLS=private ca_op "CA_FILE=$CADIR/not-a-cert.pem" -- 'panel_ca_step'
+assert_rc 1 "a file that is not a certificate is refused"
+assert_has "…and says so" "is not a certificate (PEM)"
+assert_true "…and nothing is anchored" "" store_clean
+PANEL_TLS=private ca_op "CA_FILE=$CADIR/missing.pem" -- 'panel_ca_step'
+assert_rc 1 "a missing --ca-file is refused"
+assert_has "…and says so" "cannot read the panel's CA"
+assert_true "…and nothing is anchored" "" store_clean
+
+PANEL_TLS=mismatch ca_op "CA_FILE=$PANEL_CA" -- 'panel_ca_step'
+assert_rc 1 "a certificate issued for another address is named as such"
+assert_has "…and says so" "was not issued for the address in --server"
+assert_true "…and no CA is anchored for it" "" store_clean
+
+store_reset
+PANEL_TLS=private ca_op "CA_FILE=$PANEL_CA CA_REFRESH_RC=1" -- 'panel_ca_step'
+assert_rc 1 "a failing trust-store refresh is an error"
+assert_has "…and says so" "update-ca-certificates failed"
+assert_true "…and takes its anchor back out" "" store_clean
+
+store_reset
+PANEL_TLS=private ca_op "CA_FILE=$PANEL_CA" -- \
+    'panel_ca_store() { CA_STORE_TOOL=update-ca-trust CA_STORE_DIR="$CA_ANCHOR_RHEL_DIR"; }; panel_ca_step'
+assert_rc 0 "the RHEL family's trust store works the same way"
+assert_same "…with its own anchor directory" "$CADIR/anchors-rhel/quantum-panel-ca.crt" "$PANEL_CA"
+assert_true "…and the same file elsewhere is not created" "" debian_anchor_absent
+
+store_reset
+PANEL_TLS=private ca_op "CA_FILE=$PANEL_CA" -- \
+    'have() { [[ $1 == update-ca-certificates || $1 == update-ca-trust || $1 == apt-get ]] && return 1; command -v "$1" >/dev/null 2>&1; }
+     panel_ca_step'
+assert_rc 1 "a system with no way to refresh its trust store is told so"
+assert_has "…and says so" "neither update-ca-certificates nor update-ca-trust"
+assert_true "…and nothing is anchored" "" store_clean
+
+store_reset
+PANEL_TLS=private ca_op "LOCAL_PANEL_CA=$PANEL_CA" -- 'panel_ca_step'
+assert_rc 0 "(trusted, for the uninstall case)"
+ca_op -- 'panel_ca_untrust'
+assert_rc 0 "--uninstall removes the anchor"
+assert_true "…and the host no longer trusts the panel's CA" "" store_clean
+PANEL_TLS=private ca_op -- 'panel_tls "https://panel.example.test/base"'
+assert_rc 60 "…which the probe confirms: not verified any more"
+store_reset
+
+# ===========================================================================
+echo "# install_binary: a copy that fails never passes as success"
+rodir="$WORK/ro"; mkdir -p "$rodir"; chmod 555 "$rodir"
+target="$rodir/quantum-agent"
+lib_run -- "BIN='$target' BINARY='$localbin' CHECKSUM='$sum'; install_binary"
+assert_rc 1 "a binary that cannot be written is an error"
+assert_has "…and says so" "cannot install $target.new"
+assert_lacks "…and is never reported as installed" "installed $target"
+chmod 755 "$rodir"
+
+echo "# enroll: the agent keeps its state where the unit reads it"
+fakebin="$WORK/fake-agent"
+cat > "$fakebin" <<'FAKE'
+#!/usr/bin/env bash
+# fake agent: records the state directory it was given
+printf '%s\n' "${GRE_PANEL_DIR:-<unset>}" > "$FAKE_RECORD"
+printf 'fixture agent ran\n'
+FAKE
+chmod 700 "$fakebin"
+lib_run "BIN=$fakebin" "AGENT_DIR=/etc/quantum-agent-under-test" "ASSUME_YES=0" "ROLE=" \
+    "SERVER=https://panel.example.test/base" "TOKEN=tok-fixture-state" "FAKE_RECORD=$WORK/record" \
+    "GRE_PANEL_DIR=/somewhere/else" -- \
+    'normalize_server_url() { :; }; panel_ca_step() { :; }; enroll'
+assert_rc 0 "enroll runs the agent"
+assert_same "…with GRE_PANEL_DIR pinned to the agent's directory, whatever the shell carried" \
+    "$WORK/record" <(printf '/etc/quantum-agent-under-test\n')
 
 # ===========================================================================
 echo "# the pin itself"

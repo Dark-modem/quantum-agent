@@ -44,6 +44,7 @@
 #        (--token-file FILE | --token TOKEN | QUANTUM_ENROLL_TOKEN env) \
 #        [--name NAME] [--role iran|foreign] \
 #        [--version latest|vX.Y.Z] [--binary FILE [--checksum SHA256]] \
+#        [--ca-file FILE] \
 #        [--ssh-port N] [--open PORT[/tcp|/udp]]... [--enable-firewall] \
 #        [--with-fail2ban] [--no-start] [--check] [--yes]
 #        [--upgrade] [--uninstall [--purge]] [--verify-only] [--script-version]
@@ -82,6 +83,20 @@
 #   - The service runs as root by design (ufw/sshd/sysctl/systemctl control
 #     is the agent's job); a dedicated user would break those operations.
 #
+# Panel certificate (owner's order 2026-12-06, panels installed without a
+# domain): the agent verifies the panel against the system trust store
+# before it sends anything. A panel behind a domain carries a public
+# certificate. A panel in IP mode carries one from its OWN CA, which this
+# host has to trust first — the installer does that, before enrollment:
+#   - on the panel's own server it uses /etc/quantum-panel/tls/quantum-ca.crt;
+#   - on any other server pass --ca-file FILE (that file, copied from the
+#     panel server or downloaded from the panel's TLS page);
+#   - a CA is installed only after it is proven to sign THIS panel's
+#     certificate, as the one product-owned anchor quantum-panel-ca.crt in
+#     the host trust store (update-ca-certificates / update-ca-trust);
+#     --uninstall removes it again.
+# Without it the installer stops BEFORE the token is used and says so.
+#
 # Secrets: the enrollment token is read from --token-file/--token/env, handed
 # to the privileged re-run on its command line when the script takes sudo
 # itself, passed to the binary via argv once, and never printed, logged or
@@ -95,7 +110,7 @@ export DEBIAN_FRONTEND=noninteractive
 SCRIPT_NAME="install-agent.sh"
 # The installer's OWN version — independent of the agent release it installs
 # (same contract as install-panel.sh; `--script-version` prints it).
-SCRIPT_VERSION="v1.3.0"
+SCRIPT_VERSION="v1.3.1"
 REPO="Dark-modem/quantum-agent"
 PANEL_REPO="Dark-modem/quantum-panel"   # the release line that ships the signed bundle
 SELF_URL="https://raw.githubusercontent.com/${REPO}/main/install-agent.sh"
@@ -110,6 +125,13 @@ UNIT="/etc/systemd/system/gre-agent.service"   # legacy unit name kept: the
 AGENT_DIR="/etc/quantum-agent"
 STATE_DIR="${AGENT_DIR}/desired"
 LOG_TAG="quantum-install-agent"
+# The panel's own CA (a panel installed without a domain): where it lives on
+# the panel's server, and the ONE anchor file this installer may own in the
+# host trust store (Debian family / RHEL family).
+LOCAL_PANEL_CA="/etc/quantum-panel/tls/quantum-ca.crt"
+CA_ANCHOR_NAME="quantum-panel-ca.crt"
+CA_ANCHOR_DIR="/usr/local/share/ca-certificates"
+CA_ANCHOR_RHEL_DIR="/etc/pki/ca-trust/source/anchors"
 
 # ---------------------------------------------------------------------------
 # Output helpers (no secrets may ever pass through them)
@@ -139,14 +161,15 @@ download() {
 # Arguments
 # ---------------------------------------------------------------------------
 SERVER="" TOKEN="" TOKEN_FILE="" NAME="" ROLE=""
-VERSION="latest" BINARY="" CHECKSUM=""
+VERSION="latest" BINARY="" CHECKSUM="" CA_FILE=""
+CA_STORE_TOOL="" CA_STORE_DIR="" PANEL_TLS_WHY=""
 SSH_PORT="" ENABLE_FIREWALL=0 WITH_FAIL2BAN=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 ASSUME_YES=0
 OPEN_RULES=()
 UNINSTALL=0 PURGE=0 UPGRADE=0
 STAGED_COPY=""   # internal: the private copy this script was re-run from
 ORIG_ARGS=("$@")
 
-usage() { sed -n '3,89p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,104p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -158,6 +181,7 @@ while [[ $# -gt 0 ]]; do
         --version)       VERSION="${2:-}"; shift 2;;
         --binary)        BINARY="${2:-}"; shift 2;;
         --checksum)      CHECKSUM="${2:-}"; shift 2;;
+        --ca-file)       CA_FILE="${2:-}"; shift 2;;
         --ssh-port)      SSH_PORT="${2:-}"; shift 2;;
         --open)          OPEN_RULES+=("${2:-}"); shift 2;;
         --enable-firewall) ENABLE_FIREWALL=1; shift;;
@@ -196,6 +220,9 @@ if [[ -n "$SSH_PORT" ]]; then
     [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] && (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) \
         || die "--ssh-port wants 1-65535"
 fi
+# A relative --ca-file is resolved now: the privileged re-run is started by
+# sudo and must not depend on which directory it inherits.
+[[ -n "$CA_FILE" && "$CA_FILE" != /* ]] && CA_FILE="${PWD}/${CA_FILE}"
 
 # ---------------------------------------------------------------------------
 # Cleanup: the private copy this script was re-run from, and the bundle
@@ -242,6 +269,12 @@ reexec_with_sudo() {
     fi
     [[ -s "$dir/install-agent.sh" ]] || die "cannot stage a copy of the installer for sudo"
     local -a args=("${ORIG_ARGS[@]}")
+    # …and the resolved path of a relative --ca-file.
+    local i
+    for i in "${!args[@]}"; do
+        [[ "${args[$i]}" == --ca-file && $((i + 1)) -lt ${#args[@]} && -n "$CA_FILE" ]] \
+            && args[$((i + 1))]="$CA_FILE"
+    done
     for a in "${ORIG_ARGS[@]}"; do [[ "$a" == --token || "$a" == --token-file ]] && token_given=1; done
     # A token given through the environment does not survive sudo's
     # environment reset: hand it over explicitly.
@@ -473,8 +506,19 @@ install_binary() {
     if [[ -x "$BIN" ]]; then
         cp -a "$BIN" "${BIN}.bak"   # one-generation rollback copy
     fi
-    install -m 0755 "$tmp" "${BIN}.new" && mv -f "${BIN}.new" "$BIN"
+    # Two commands, each checked. As one `install … && mv …` list a failed
+    # install (full disk, read-only /usr/local) did not stop the run: it
+    # printed "installed", went on to enroll, and started whatever was
+    # (or was not) at $BIN.
+    if ! install -m 0755 "$tmp" "${BIN}.new"; then
+        rm -f "$tmp" "${BIN}.new"
+        die "cannot install ${BIN}.new (read-only filesystem, full disk or missing permission) — the binary at $BIN is unchanged"
+    fi
     rm -f "$tmp"
+    if ! mv -f "${BIN}.new" "$BIN"; then
+        rm -f "${BIN}.new"
+        die "cannot move ${BIN}.new to $BIN — the binary at $BIN is unchanged"
+    fi
     info "installed $BIN (sha256 ${new:0:12}…)"
 }
 
@@ -511,9 +555,9 @@ normalize_server_url() {
     fi
     # Validate BEFORE enrolling (item 7: the enroll must not 404 silently).
     local code
-    # -k: the panel's FIRST-start certificate is self-signed by design
-    # (the agent binary pins it on enroll); this probe only checks that
-    # the endpoint EXISTS — TLS trust is not its job.
+    # -k: the endpoint EXISTS whatever certificate the panel carries — this
+    # probe only finds it. Trust is the next step (panel_ca_step): the agent
+    # itself verifies the panel before it sends the token.
     code="$(trun 15 curl -sk -o /dev/null -w '%{http_code}' --max-time 10 \
         "$url/api/agent/enroll" -X POST 2>/dev/null || echo 000)"
     case "$code" in
@@ -526,6 +570,139 @@ Provide the FULL panel URL including the random base path: --server https://IP:7
     SERVER="$url"
 }
 
+# ---------------------------------------------------------------------------
+# Step 2a: the panel's certificate. The agent verifies the panel against the
+# system trust store before it sends anything. A panel behind a domain
+# carries a public certificate. A panel installed without a domain (IP mode)
+# carries one from its OWN CA, which this host has to trust first.
+# ---------------------------------------------------------------------------
+# panel_tls_probe URL [curl args…]: an empty POST to the enroll endpoint, no
+# token involved. Exit 0 when this host verifies the panel's certificate;
+# else curl's exit code, with curl's reason (its first line) in PANEL_TLS_WHY.
+panel_tls_probe() {
+    local rc=0
+    PANEL_TLS_WHY="$(trun 15 curl -sS -o /dev/null --max-time 10 "${@:2}" \
+        "$1/api/agent/enroll" -X POST 2>&1 >/dev/null)" || rc=$?
+    PANEL_TLS_WHY="${PANEL_TLS_WHY#curl: (*) }"
+    PANEL_TLS_WHY="${PANEL_TLS_WHY%%$'\n'*}"
+    return "$rc"
+}
+panel_tls() { panel_tls_probe "$1"; }
+
+panel_untrusted_help() {
+    printf '%s\n' \
+"the panel's certificate is not verified on this host: ${PANEL_TLS_WHY:-no reason from curl}" \
+"The panel serves HTTPS with its own CA (installed without a domain) and this host does not know it. The agent will not send its token to a panel it cannot verify." \
+"Bring the panel's CA to this host and pass it:" \
+"  1. on the panel server:  cat $LOCAL_PANEL_CA" \
+"     (or download it from the panel: TLS page, CA certificate)" \
+"  2. save it here as quantum-ca.crt and re-run with:  --ca-file quantum-ca.crt" \
+"nothing was enrolled"
+}
+
+# panel_ca_store: the tool that refreshes this host's trust store, and the
+# directory it reads anchors from. Exit 1 when the system has neither.
+panel_ca_store() {
+    if have update-ca-certificates; then
+        CA_STORE_TOOL=update-ca-certificates CA_STORE_DIR="$CA_ANCHOR_DIR"
+    elif have update-ca-trust; then
+        CA_STORE_TOOL=update-ca-trust CA_STORE_DIR="$CA_ANCHOR_RHEL_DIR"
+    else
+        return 1
+    fi
+}
+panel_ca_refresh() {
+    if [[ "$CA_STORE_TOOL" == update-ca-trust ]]; then
+        trun 60 update-ca-trust extract >/dev/null 2>&1
+    else
+        trun 60 "$CA_STORE_TOOL" >/dev/null 2>&1
+    fi
+}
+
+# panel_ca_trust FILE: make this host trust the panel's CA (PEM). The file is
+# PROVEN first — it must be what signs THIS panel's certificate — because a
+# host trust store is no place for an unverified file. One product-owned
+# anchor; a run that cannot finish removes what it added.
+panel_ca_trust() {
+    local ca="$1" anchor added=0
+    [[ -r "$ca" ]] || die "cannot read the panel's CA: $ca — nothing was enrolled"
+    if have openssl && ! trun 10 openssl x509 -in "$ca" -noout >/dev/null 2>&1; then
+        die "$ca is not a certificate (PEM) — the panel's CA is $LOCAL_PANEL_CA on the panel's server; nothing was enrolled"
+    fi
+    if ! panel_tls_probe "$SERVER" --cacert "$ca"; then
+        die "$ca is not the CA that signed the certificate ${SERVER} presents (${PANEL_TLS_WHY:-}).
+Another or an older CA — the file to bring is $LOCAL_PANEL_CA from THAT panel's server; nothing was enrolled"
+    fi
+    if ! panel_ca_store; then
+        # (Debian family) a stripped system without ca-certificates.
+        if [[ $EUID -eq 0 ]] && have apt-get; then
+            info "ca-certificates is missing — installing it"
+            DEBIAN_FRONTEND=noninteractive trun 180 apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+                -o DPkg::Lock::Timeout=120 update -qq </dev/null >/dev/null 2>&1 || true
+            DEBIAN_FRONTEND=noninteractive trun 300 apt-get -o DPkg::Lock::Timeout=120 \
+                -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+                install -y ca-certificates </dev/null >/dev/null 2>&1 || true
+        fi
+        panel_ca_store \
+            || die "cannot trust the panel's CA on this system: neither update-ca-certificates nor update-ca-trust is available.
+Install the ca-certificates package, then re-run — nothing was enrolled"
+    fi
+    anchor="${CA_STORE_DIR}/${CA_ANCHOR_NAME}"
+    mkdir -p "$CA_STORE_DIR"
+    if [[ ! -f "$anchor" ]] || ! cmp -s "$ca" "$anchor"; then
+        install -m 0644 "$ca" "$anchor"
+        added=1
+        info "the panel's CA installed as $anchor"
+    fi
+    if ! panel_ca_refresh; then
+        [[ $added -eq 1 ]] && rm -f "$anchor"
+        die "$CA_STORE_TOOL failed — the panel's CA is not trusted here; nothing was enrolled"
+    fi
+    if ! panel_tls "$SERVER"; then
+        if [[ $added -eq 1 ]]; then rm -f "$anchor"; panel_ca_refresh || true; fi
+        die "the panel's certificate is still not verified after trusting $ca (${PANEL_TLS_WHY:-}):
+the system trust store did not take the CA — nothing was enrolled"
+    fi
+    info "this host now verifies the panel's certificate (its CA is trusted system-wide; --uninstall removes it)"
+}
+
+# panel_ca_step: run before the agent enrolls, so the token is only ever
+# sent to a panel this host verifies. Already verified: nothing to do.
+panel_ca_step() {
+    if panel_tls "$SERVER"; then
+        info "the panel's certificate is verified on this host"
+        return 0
+    fi
+    case "${PANEL_TLS_WHY:-}" in
+        *"does not match"*|*"no alternative certificate"*)
+            die "the panel's certificate was not issued for the address in --server:
+  ${PANEL_TLS_WHY}
+Enroll with the address the certificate carries (the one install-panel.sh --ip was given), or issue a certificate for this address on the panel (TLS page).
+nothing was enrolled" ;;
+    esac
+    local ca="${CA_FILE:-}"
+    if [[ -z "$ca" && -s "$LOCAL_PANEL_CA" ]]; then
+        # The panel is installed on this host: its CA is right here.
+        ca="$LOCAL_PANEL_CA"
+        info "the panel is installed on this host — using its own CA"
+    fi
+    [[ -n "$ca" ]] || die "$(panel_untrusted_help)"
+    panel_ca_trust "$ca"
+}
+
+# panel_ca_untrust: the anchor this installer added (the panel itself needs
+# no trust from this host). Only called with something to remove.
+panel_ca_untrust() {
+    local anchor
+    for anchor in "$CA_ANCHOR_DIR/$CA_ANCHOR_NAME" "$CA_ANCHOR_RHEL_DIR/$CA_ANCHOR_NAME"; do
+        [[ -f "$anchor" ]] || continue
+        rm -f "$anchor" && info "removed $anchor — the panel's CA is no longer trusted here"
+    done
+    have update-ca-certificates && trun 60 update-ca-certificates >/dev/null 2>&1 || true
+    have update-ca-trust && trun 60 update-ca-trust extract >/dev/null 2>&1 || true
+    return 0
+}
+
 enroll() {
     [[ -n "$TOKEN" ]] || { warn "no enrollment token given (--token/--token-file); skipping enrollment — the agent will stay unprovisioned"; return 0; }
     normalize_server_url
@@ -536,11 +713,15 @@ enroll() {
         info "agent.json already present — keeping existing enrollment (use FORCE_ENROLL=1 to re-enroll)"
         return 0
     fi
+    panel_ca_step
     local out rc display_name
     display_name="${NAME:-$(hostname 2>/dev/null || printf agent)}"
     [[ -n "$ROLE" ]] && display_name="${display_name} (${ROLE})"
     set +e
-    out="$(trun 90 "$BIN" enroll --server "$SERVER" --token "$TOKEN" --name "$display_name" 2>&1)"
+    # GRE_PANEL_DIR is pinned to the directory the unit reads (the agent
+    # honours it from the environment): inherited from an operator's shell,
+    # it made enroll write agent.json where the service never looks.
+    out="$(GRE_PANEL_DIR="$AGENT_DIR" trun 90 "$BIN" enroll --server "$SERVER" --token "$TOKEN" --name "$display_name" 2>&1)"
     rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then
@@ -549,6 +730,15 @@ enroll() {
         # never echoed: its occurrences are redacted before display.
         local msg
         msg="$(printf '%s\n' "$out" | sed -E "s/$TOKEN/[REDACTED]/g" | tail -5)"
+        if [[ "$out" == *"tls:"* ]]; then
+            die "enrollment failed (exit $rc):
+$msg
+the agent could not verify the panel's certificate. On a panel installed without a domain its CA has to be trusted on this host — the installer does that with --ca-file (or by itself on the panel's own server)."
+        fi
+        if [[ $rc -eq 126 || $rc -eq 127 ]]; then
+            die "enrollment failed (exit $rc): the agent binary could not be run
+$msg"
+        fi
         die "enrollment failed (exit $rc):
 $msg
 check --server reachability and token validity"
@@ -837,6 +1027,16 @@ verify() {
     else
         warn "not enrolled (no ${AGENT_DIR}/agent.json)"
     fi
+    if [[ -n "$SERVER" ]]; then
+        # With --server: can this host verify the panel? An agent on a host
+        # that cannot reconnects forever.
+        if panel_tls "$SERVER"; then
+            info "the panel's certificate is verified on this host"
+        else
+            warn "the panel's certificate is NOT verified on this host (${PANEL_TLS_WHY:-}) — the agent cannot connect to it; re-run the installer with --ca-file"
+            ok=0
+        fi
+    fi
     local ssh_port; ssh_port="$(detect_ssh_port || true)"
     if [[ -n "$ssh_port" ]] && ssh_banner_ok "$ssh_port"; then
         info "SSH path verified on port ${ssh_port}"
@@ -936,7 +1136,9 @@ agent_doctor_step() {
     # from its inode (found by the AGENT-19 systemd installer e2e).
     set +e
     local out rc
-    out="$("$BIN" doctor check 2>&1 | tail -3)"
+    # GRE_PANEL_DIR pinned like enroll: the doctor reports on the directory
+    # the service reads, whatever the shell carried.
+    out="$(GRE_PANEL_DIR="$AGENT_DIR" "$BIN" doctor check 2>&1 | tail -3)"
     rc=$?
     set -e
     if [[ $rc -eq 0 ]]; then
@@ -984,6 +1186,11 @@ agent_uninstall() {
     done
     # and the firewall allows this installer tagged (ssh + declared ports)
     fw_revoke_ours
+    # the panel's CA this installer anchored so the agent could verify its
+    # panel (a panel installed without a domain)
+    if [[ -f "$CA_ANCHOR_DIR/$CA_ANCHOR_NAME" || -f "$CA_ANCHOR_RHEL_DIR/$CA_ANCHOR_NAME" ]]; then
+        panel_ca_untrust
+    fi
     if [[ $PURGE -eq 1 ]]; then
         for d in "$AGENT_DIR" /var/lib/quantum-agent; do
             [[ -d "$d" ]] && { rm -rf "$d" && info "purged $d"; }

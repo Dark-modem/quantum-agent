@@ -13,6 +13,8 @@ An install needs exactly one way to reach the panel:
 
 Giving both is refused. In the menu, `[1]` asks which way first. A later run with the other mode converges the panel bind to that mode and leaves the other mode's files in place. `--check`, the menu status table and "Login details" read the installed mode from `/etc/quantum-panel/install-mode`, falling back to the TLS metadata or the nginx site. `--check-external` applies to the domain mode only, because it needs a publicly trusted certificate.
 
+Agents of an IP-mode panel need its CA, because the agent verifies the panel against the system trust store before it sends anything. `install-agent.sh` takes `/etc/quantum-panel/tls/quantum-ca.crt` by itself on the panel's own server; on any other server the operator copies the file there and passes `--ca-file`. It anchors the CA as `quantum-panel-ca.crt` only after proving that it signs this panel's certificate, and its `--uninstall` removes it. The panel installer's `--uninstall` removes that anchor as well, together with the pre-nginx `quantum-panel-selfsigned.crt`.
+
 ## Local fallback and verification
 
 From a checkout containing the tool, use Python 3, Git and Bash (on Windows, use Git Bash and `python` if `python3` is unavailable). Pick the exact commit and a new output directory whose parent already exists:
