@@ -57,6 +57,28 @@ fixtures() { # marker tags… — the version file and both listings
     feed "$@" > "$ORIGIN/releases.atom"
     listing "$@" > "$ORIGIN/releases"
 }
+# The same two listings with every entry on ONE line — a proxy may fold them.
+feed_folded() { # tags…
+    local t
+    printf '<feed>'
+    for t in "$@"; do
+        printf '<entry><link href="https://github.com/fixture/panel/releases/tag/%s"/></entry>' "$t"
+    done
+    printf '</feed>'
+}
+listing_folded() { # tags…
+    local t out=
+    for t in "$@"; do
+        out+="${out:+,}{\"tag_name\": \"$t\", \"prerelease\": true}"
+    done
+    printf '[%s]\n' "$out"
+}
+fixtures_folded() { # marker tags… — the version file, and both listings folded
+    printf '%s\n' "$1" > "$ORIGIN/latest-release.txt"
+    shift
+    feed_folded "$@" > "$ORIGIN/releases.atom"
+    listing_folded "$@" > "$ORIGIN/releases"
+}
 
 # --- the fake network ----------------------------------------------------------
 cat > "$MOCK/bin/curl" <<'MOCK'
@@ -204,6 +226,21 @@ assert_out "$BETA" "…to the feed's first tag that is not a Dev build"
 lib_run 'FAIL_URLS=latest-release.txt releases.atom' -- 'have() { [[ "$1" == wget ]]; }; release_newest'
 assert_out "$BETA" "…and falls back to the API"
 
+echo "# the same listings folded onto one line: still the FIRST fitting tag, never the last"
+fixtures_folded "$LATEST" "$DEV" "$BETA" "$LATEST"
+lib_run FAIL_URLS=latest-release.txt -- 'release_newest'
+assert_out "$BETA" "a folded feed → the feed's first tag that is not a Dev build (not the oldest one)"
+lib_run "FAIL_URLS=latest-release.txt releases.atom" -- 'release_newest'
+assert_out "$BETA" "a folded API listing → the API's first tag that is not a Dev build"
+lib_run -- 'release_newest_dev'
+assert_out "$DEV" "--dev → the newest Dev build of a folded feed"
+lib_run FAIL_URLS=releases.atom -- 'release_newest_dev'
+assert_out "$DEV" "…and of a folded API listing"
+lib_run FAIL_URLS=latest-release.txt -- 'release_tag'
+assert_out "$BETA" "the console → a folded feed's first tag that is not a Dev build"
+lib_run "FAIL_URLS=latest-release.txt releases.atom" -- 'release_tag'
+assert_out "$BETA" "…and a folded API listing's"
+
 echo "# the console asks the same question"
 fixtures "$LATEST" "$DEV" "$BETA" "$LATEST"
 lib_run -- 'release_tag'
@@ -221,7 +258,7 @@ assert_rc 1 "neither curl nor wget → no version"
 echo "# the command line"
 run_cli -- --script-version
 assert_rc 0 "--script-version"
-assert_out "install-agent.sh v1.3.3" "…names the installer's own version"
+assert_out "install-agent.sh v1.3.4" "…names the installer's own version"
 run_cli -- --help
 assert_rc 0 "--help"
 assert_has "…shows --dev" "[--dev]"

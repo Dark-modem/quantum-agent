@@ -128,7 +128,7 @@ export DEBIAN_FRONTEND=noninteractive
 SCRIPT_NAME="install-agent.sh"
 # The installer's OWN version — independent of the agent release it installs
 # (same contract as install-panel.sh; `--script-version` prints it).
-SCRIPT_VERSION="v1.3.3"
+SCRIPT_VERSION="v1.3.4"
 REPO="Dark-modem/quantum-agent"
 PANEL_REPO="Dark-modem/quantum-panel"   # the release line that ships the signed bundle
 SELF_URL="https://raw.githubusercontent.com/${REPO}/main/install-agent.sh"
@@ -389,7 +389,9 @@ fetch_binary() { # dest
 #             version a plain install gets), the public feed, then the API;
 #   dev     — the public feed, then the API.
 # In a feed or an API listing "release" takes the first tag that is not a
-# Dev build, "dev" the first tag that is one.
+# Dev build, "dev" the first tag that is one — over EVERY tag of the listing,
+# in its order, whether GitHub spreads the entries over lines or a proxy
+# folds them all onto one (a per-line match sees only the last one then).
 release_pick() { # kind
     local kind="$1" out url probe tag
     local -a tags probes=(
@@ -411,9 +413,10 @@ release_pick() { # kind
             continue
         fi
         if [[ "${probe%%|*}" == feed ]]; then
-            mapfile -t tags < <(printf '%s' "$out" | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p')
+            mapfile -t tags < <(printf '%s' "$out" | grep -o '/releases/tag/[^"<]*"' | sed 's|^/releases/tag/||; s|"$||')
         else
-            mapfile -t tags < <(printf '%s' "$out" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+            mapfile -t tags < <(printf '%s' "$out" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+                | sed 's/^"tag_name"[[:space:]]*:[[:space:]]*"\(.*\)"$/\1/')
         fi
         for tag in "${tags[@]:-}"; do
             [[ -n "$tag" ]] && release_tag_ok "$tag" || continue

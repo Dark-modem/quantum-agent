@@ -112,10 +112,13 @@ release_tag() { # the version a plain install gets: raw -> feed -> API
             fi
             continue
         fi
+        # every tag of the listing, in its order — one entry per line as
+        # GitHub prints it, or all on one line as a proxy may fold it
         if [[ "${probe%%|*}" == feed ]]; then
-            mapfile -t tags < <(printf '%s' "$out" | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p')
+            mapfile -t tags < <(printf '%s' "$out" | grep -o '/releases/tag/[^"<]*"' | sed 's|^/releases/tag/||; s|"$||')
         else
-            mapfile -t tags < <(printf '%s' "$out" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+            mapfile -t tags < <(printf '%s' "$out" | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' \
+                | sed 's/^"tag_name"[[:space:]]*:[[:space:]]*"\(.*\)"$/\1/')
         fi
         for tag in "${tags[@]:-}"; do
             [[ -n "$tag" ]] || continue
