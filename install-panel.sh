@@ -50,6 +50,11 @@
 #        - the certificate carries the server's public IPv4 (taken from the
 #          default route when not given); browsers warn about it once — the
 #          CA file is /etc/quantum-panel/tls/quantum-ca.crt
+#        - AGENTS need that CA as well (the agent verifies the panel before
+#          it sends anything): install-agent.sh takes it by itself on this
+#          server; on another server copy the file there and pass
+#          --ca-file. --uninstall removes the panel's CA from the host trust
+#          store.
 #        - HTTPS listens on every interface on <tls-port> (7443); the
 #          cleartext listener stays on 127.0.0.1 (panel.json http_bind_host)
 #        - the login page is verified on the server against the panel's own
@@ -121,7 +126,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.10"
+SCRIPT_VERSION="v1.7.11"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -739,7 +744,7 @@ PANEL_BASE=""   # the UI base path the PANEL actually assigned (panel.json)
 IP_MODE=0 PANEL_IP=""
 RUN_MODE=""     # ip | nginx — set by run_install and --check (see install_mode)
 
-usage() { sed -n '3,114p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,119p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 ORIG_ARGC=$#   # the interactive menu opens ONLY for a flag-less invocation
 while [[ $# -gt 0 ]]; do
@@ -2177,6 +2182,7 @@ print_access_proof() {
         final_url="https://${PANEL_IP}:${TLS_PORT}${bp}/"
         info "login URL: ${final_url}"
         info "The certificate comes from the panel's own CA: browsers warn about it once. To trust it, install ${PANEL_DIR}/tls/quantum-ca.crt on your device."
+        info "Agents need that CA as well: on this server the agent installer finds it by itself; on another server copy ${PANEL_DIR}/tls/quantum-ca.crt there and pass --ca-file."
         info "Public reachability was not tested. If the browser cannot connect, open inbound TCP ${TLS_PORT} (host/provider firewall)."
     else
         # Domain mode: the panel is loopback, so the domain is the ONE URL
@@ -2337,13 +2343,18 @@ panel_uninstall() {
         "$F2B_JAIL" \
         "$RENEW_HOOK" \
         "$CONSOLE_BIN" \
-        /usr/local/share/ca-certificates/quantum-panel-selfsigned.crt; do
+        /usr/local/share/ca-certificates/quantum-panel-selfsigned.crt \
+        /usr/local/share/ca-certificates/quantum-panel-ca.crt \
+        /etc/pki/ca-trust/source/anchors/quantum-panel-ca.crt; do
         if [[ -e "$ours" ]]; then rm -f "$ours" && vlog "removed $ours"; fi
     done
     rmdir "$(dirname "$TRUSTED_PROXY_DROPIN")" 2>/dev/null || true
-    # the self-signed cert was also published into the host trust store —
-    # refresh it so no dangling anchor remains (bounded, fail-soft)
+    # the panel's certificates were also published into the host trust store
+    # (the old self-signed anchor; the panel's CA that install-agent.sh
+    # anchored so agents could verify this panel — both gone with the panel)
+    # — refresh it so no dangling anchor remains (bounded, fail-soft)
     if have update-ca-certificates; then trun 30 update-ca-certificates >/dev/null 2>&1 || true; fi
+    if have update-ca-trust; then trun 30 update-ca-trust extract >/dev/null 2>&1 || true; fi
     if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi
     # FULL purge (human order 2026-11-30): config, credentials, self-signed
     # TLS, database and the stored installer copy all go — no data kept.
@@ -2455,6 +2466,7 @@ print_final_notes() {
         info "On-server HTTPS verified with the panel's own CA; public ingress not tested."
         info "done — login: https://${PANEL_IP}:${TLS_PORT}${bp}/"
         info "browsers warn about this certificate once — to trust it, install ${PANEL_DIR}/tls/quantum-ca.crt on your device"
+        info "agents on other servers need that CA file too: copy ${PANEL_DIR}/tls/quantum-ca.crt there and pass --ca-file to the agent installer"
         info "if the browser cannot connect, open inbound TCP ${TLS_PORT} in the host/provider firewall"
     else
         info 'On-server HTTPS verified; public ingress not tested. To check from a separate client, run bash install-panel.sh --check-external.'

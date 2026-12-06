@@ -878,8 +878,25 @@ trun() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("done — login: https://192.0.2.10:7443/fixture-login/", result.stdout)
         self.assertIn("/tls/quantum-ca.crt", result.stdout)
+        self.assertIn(f"copy {self.root / 'panel-dir'}/tls/quantum-ca.crt there and pass --ca-file to the agent installer",
+                      result.stdout)
         self.assertIn("open inbound TCP 7443", result.stdout)
         self.assertNotIn("--check-external", result.stdout)
+
+    def test_uninstall_takes_the_panels_ca_out_of_the_host_trust_store(self):
+        # install-agent.sh anchors the panel's CA (quantum-panel-ca.crt) so
+        # agents can verify an IP-mode panel; the panel's own uninstall
+        # removes it together with the pre-nginx self-signed anchor, and
+        # refreshes either family's trust store.
+        text = INSTALLER.read_text(encoding="utf-8")
+        start = text.index("panel_uninstall() {")
+        uninstall = text[start:text.index("\n}\n", start)]
+        for name in ("/usr/local/share/ca-certificates/quantum-panel-selfsigned.crt",
+                     "/usr/local/share/ca-certificates/quantum-panel-ca.crt",
+                     "/etc/pki/ca-trust/source/anchors/quantum-panel-ca.crt",
+                     "update-ca-certificates", "update-ca-trust extract"):
+            with self.subTest(name=name):
+                self.assertIn(name, uninstall)
 
     def test_ip_flag_is_exclusive_and_validated_before_any_download(self):
         binary = self.root / "candidate"
