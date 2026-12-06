@@ -3,8 +3,9 @@
 # install-agent.sh — Quantum agent installer (phase1/hardening rewrite)
 #
 # Installs quantum-agent on a tunnel server (Iran or Hetzner):
-#   1. downloads the release binary + checksums.txt and verifies SHA-256
-#      (or installs --binary with an explicit --checksum)
+#   1. downloads the SIGNED release bundle and verifies it before anything
+#      is installed (see "Release acquisition" below), or installs --binary
+#      with an explicit --checksum
 #   2. enrolls the endpoint with the panel (token never echoed or logged)
 #   3. writes a HARDENED systemd unit (see HARDENING NOTES below)
 #   4. applies the conservative initial security profile — the SAFE subset —
@@ -32,13 +33,34 @@
 #     and port moves are panel desired-state items applied by the
 #     hardening module with its rollback timer — never by an installer.
 #
-# Usage:
-#   sudo bash install-agent.sh --server https://panel.example:7443[/base] \
+# Usage — one command, no root shell and no prepared download:
+#   bash <(curl -fsSL https://raw.githubusercontent.com/Dark-modem/quantum-agent/main/install-agent.sh) \
+#        --server https://<panel-host>[:7443]/<base> --token TOKEN
+#
+# Run as a normal user: the script takes sudo itself. The panel's "Add
+# agent" dialog prints this command with its own address and a fresh token.
+# Downloaded-first form, and every option:
+#   bash install-agent.sh --server https://<panel-host>[:7443]/<base> \
 #        (--token-file FILE | --token TOKEN | QUANTUM_ENROLL_TOKEN env) \
 #        [--name NAME] [--role iran|foreign] \
 #        [--version latest|vX.Y.Z] [--binary FILE [--checksum SHA256]] \
 #        [--ssh-port N] [--open PORT[/tcp|/udp]]... [--enable-firewall] \
 #        [--with-fail2ban] [--no-start] [--check] [--yes]
+#        [--upgrade] [--uninstall [--purge]] [--verify-only] [--script-version]
+#
+# Release acquisition (owner's order 2026-12-06: the agent installer is
+# self-sufficient and fully separate from the panel's):
+#   - the newest release of Dark-modem/quantum-panel, pre-releases included
+#     (override: --version vX.Y.Z);
+#   - quantum-bundle-<version>.zip + SHA256SUMS + SHA256SUMS.sig;
+#   - the bundle's sha256 against SHA256SUMS, and SHA256SUMS against the
+#     ed25519 signature with the release key PINNED in this script (a key
+#     downloaded next to the signature would prove nothing);
+#   - the agent binary out of the bundle, checked against the bundle's own
+#     bin/checksums.txt (covered by the signed bundle hash).
+#   A network failure is an error; a bad hash or signature is FATAL. Nothing
+#   unverified is ever installed. Offline: run a verified bundle's own
+#   install-agent.sh, or pass --binary with --checksum.
 #
 # Idempotent: every step detects its own previous effect and skips. Re-runs
 # upgrade the binary in place (previous binary kept as .bak, restored if
@@ -60,9 +82,11 @@
 #   - The service runs as root by design (ufw/sshd/sysctl/systemctl control
 #     is the agent's job); a dedicated user would break those operations.
 #
-# Secrets: the enrollment token is read from --token-file/env, passed to
-# the binary via argv once, and never printed, logged or stored by this
-# script. No SSH keys are generated, installed or transported here.
+# Secrets: the enrollment token is read from --token-file/--token/env, handed
+# to the privileged re-run on its command line when the script takes sudo
+# itself, passed to the binary via argv once, and never printed, logged or
+# stored by this script. No SSH keys are generated, installed or transported
+# here.
 ###############################################################################
 set -euo pipefail
 export LC_ALL=C
@@ -71,8 +95,14 @@ export DEBIAN_FRONTEND=noninteractive
 SCRIPT_NAME="install-agent.sh"
 # The installer's OWN version — independent of the agent release it installs
 # (same contract as install-panel.sh; `--script-version` prints it).
-SCRIPT_VERSION="v1.2.0"
+SCRIPT_VERSION="v1.3.0"
 REPO="Dark-modem/quantum-agent"
+PANEL_REPO="Dark-modem/quantum-panel"   # the release line that ships the signed bundle
+SELF_URL="https://raw.githubusercontent.com/${REPO}/main/install-agent.sh"
+# The release signing key, pinned. Rotating it needs a new installer version.
+SIGNING_KEY='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAX0xZa291c69bx899sfLbQiLHtNoeznuMoDRsKkX/8x0=
+-----END PUBLIC KEY-----'
 BIN="/usr/local/bin/quantum-agent"
 UNIT="/etc/systemd/system/gre-agent.service"   # legacy unit name kept: the
                                                # binary's install/uninstall
@@ -97,6 +127,14 @@ trun() { timeout --kill-after=5 "$1" "${@:2}"; }
 need_root() { [[ $EUID -eq 0 ]] || die "run as root: sudo bash $SCRIPT_NAME ..."; }
 need_systemd() { have systemctl || die "systemd is required (no systemctl)"; }
 
+# download URL DEST — the only network primitive of this script.
+# Iran field: mirrors may be FILTERED (packets dropped, not refused) — a
+# short connect timeout and one retry so a dead mirror fails fast.
+download() {
+    if have curl; then trun 300 curl -fsSL --retry 1 --connect-timeout 10 "$1" -o "$2"
+    else trun 300 wget -qO "$2" "$1"; fi
+}
+
 # ---------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------
@@ -105,8 +143,10 @@ VERSION="latest" BINARY="" CHECKSUM=""
 SSH_PORT="" ENABLE_FIREWALL=0 WITH_FAIL2BAN=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 ASSUME_YES=0
 OPEN_RULES=()
 UNINSTALL=0 PURGE=0 UPGRADE=0
+STAGED_COPY=""   # internal: the private copy this script was re-run from
+ORIG_ARGS=("$@")
 
-usage() { sed -n '3,41p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,89p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -130,6 +170,7 @@ while [[ $# -gt 0 ]]; do
         --uninstall)     UNINSTALL=1; shift;;
         --purge)         PURGE=1; UNINSTALL=1; shift;;
         --upgrade)       UPGRADE=1; shift;;
+        --staged-copy)   STAGED_COPY="${2:-}"; shift 2;;   # internal (see reexec_with_sudo)
         -h|--help)       usage; exit 0;;
         *) die "unknown argument: $1 (see --help)";;
     esac
@@ -155,6 +196,62 @@ if [[ -n "$SSH_PORT" ]]; then
     [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] && (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) \
         || die "--ssh-port wants 1-65535"
 fi
+
+# ---------------------------------------------------------------------------
+# Cleanup: the private copy this script was re-run from, and the bundle
+# workspace. The EXIT trap covers every die() and a failed download.
+# ---------------------------------------------------------------------------
+FETCH_WORK="" VERIFY_TMP=""
+cleanup() {
+    if [[ -n "$STAGED_COPY" ]]; then
+        # Only the private directory staged for this very re-run: one file,
+        # then the directory — rmdir refuses anything else inside.
+        if [[ "$STAGED_COPY" =~ ^/[^[:space:]]+/quantum-agent-install\.[A-Za-z0-9]+$ ]]; then
+            rm -f -- "$STAGED_COPY/install-agent.sh"
+            rmdir -- "$STAGED_COPY" 2>/dev/null || true
+        fi
+    fi
+    if [[ -n "$FETCH_WORK" && -d "$FETCH_WORK" ]]; then rm -rf -- "$FETCH_WORK"; fi
+    if [[ -n "$VERIFY_TMP" && -f "$VERIFY_TMP" ]]; then rm -f -- "$VERIFY_TMP"; fi
+    return 0
+}
+trap cleanup EXIT
+if [[ -n "$STAGED_COPY" && ! "$STAGED_COPY" =~ ^/[^[:space:]]+/quantum-agent-install\.[A-Za-z0-9]+$ ]]; then
+    die "refusing --staged-copy: not a directory this installer staged"
+fi
+
+# ---------------------------------------------------------------------------
+# Privilege: an install, upgrade, uninstall or --check needs root. Run as a
+# normal user, the script re-runs itself under sudo — from a real copy,
+# because under `bash <(curl …)` $0 is a pipe that cannot be read twice
+# (and sudo's child could not read it at all).
+# ---------------------------------------------------------------------------
+reexec_with_sudo() {
+    have sudo || die "not root and no sudo available — run as root: sudo bash $SCRIPT_NAME ..."
+    local dir rc=0 a token_given=0
+    dir="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/quantum-agent-install.XXXXXX")" \
+        || die "cannot stage a copy of the installer for sudo"
+    if [[ -f "$0" && -r "$0" ]] && cp -f -- "$0" "$dir/install-agent.sh" 2>/dev/null; then
+        :
+    else
+        have curl || have wget || { rmdir -- "$dir" 2>/dev/null || true
+                                    die "cannot stage a copy of the installer for sudo (no curl/wget)"; }
+        download "$SELF_URL" "$dir/install-agent.sh" \
+            || { rm -f -- "$dir/install-agent.sh"; rmdir -- "$dir" 2>/dev/null || true
+                 die "cannot fetch $SELF_URL to stage it for sudo"; }
+    fi
+    [[ -s "$dir/install-agent.sh" ]] || die "cannot stage a copy of the installer for sudo"
+    local -a args=("${ORIG_ARGS[@]}")
+    for a in "${ORIG_ARGS[@]}"; do [[ "$a" == --token || "$a" == --token-file ]] && token_given=1; done
+    # A token given through the environment does not survive sudo's
+    # environment reset: hand it over explicitly.
+    if [[ -n "$TOKEN" && $token_given -eq 0 ]]; then args+=(--token "$TOKEN"); fi
+    info "not root — running the installer again with sudo"
+    sudo -- bash "$dir/install-agent.sh" --staged-copy "$dir" "${args[@]}" || rc=$?
+    rm -f -- "$dir/install-agent.sh"; rmdir -- "$dir" 2>/dev/null || true
+    exit "$rc"
+}
+if [[ $EUID -ne 0 && $VERIFY_ONLY -eq 0 ]]; then reexec_with_sudo; fi
 
 # ---------------------------------------------------------------------------
 # SSH door verification: a REAL banner on 127.0.0.1:<port>, not "port open".
@@ -221,41 +318,143 @@ fetch_binary() { # dest
     fi
     have curl || have wget || die "need curl or wget to download the release"
     if [[ "$VERSION" == "latest" ]]; then
-        VERSION="$(release_latest)" || die "cannot resolve the latest release tag"
+        VERSION="$(release_newest)" \
+            || die "cannot resolve the newest release (GitHub unreachable or filtered?) — pass --version vX.Y.Z, or use --binary with --checksum"
     fi
-    local url_base="https://github.com/${REPO}/releases/download/${VERSION}"
-    local asset="quantum-agent-linux-${arch}"
-    local sums; sums="$(mktemp -t quantum-sums.XXXXXX)"
-    info "downloading ${asset} (${VERSION})"
-    download "$url_base/$asset" "$dest" || { rm -f "$sums"; die "download failed: $asset"; }
-    download "$url_base/checksums.txt" "$sums" \
-        || { rm -f "$sums"; die "download failed: checksums.txt (refusing an unverified binary)"; }
-    local want
-    want="$(trun 10 awk -v a="$asset" '$2==a || $2=="*"a {print $1}' "$sums")"
-    rm -f "$sums"
-    [[ -n "$want" ]] || die "checksums.txt has no entry for $asset"
-    local got; got="$(trun 60 sha256sum "$dest" | awk '{print $1}')"
+    fetch_bundle_binary "$dest"
+}
+
+# release_newest: the newest published release of the panel repository,
+# pre-releases included. Three bounded probes; a filtered one is skipped:
+# the public feed, a version file on raw, then the API. Prints vX.Y.Z, or
+# returns 1 — never a guess.
+release_newest() {
+    local out url probe
+    local -a probes=(
+        "feed|https://github.com/${PANEL_REPO}/releases.atom"
+        "marker|https://raw.githubusercontent.com/${PANEL_REPO}/main/latest-release.txt"
+        "api|https://api.github.com/repos/${PANEL_REPO}/releases?per_page=1"
+    )
+    for probe in "${probes[@]}"; do
+        url="${probe#*|}"
+        if have curl; then
+            out="$(trun 25 curl -fsSL --connect-timeout 8 --retry 0 "$url" 2>/dev/null || true)"
+        else
+            out="$(trun 25 wget -qO- --timeout=15 "$url" 2>/dev/null || true)"
+        fi
+        case "${probe%%|*}" in
+            feed)   out="$(printf '%s' "$out" | sed -n 's:.*/releases/tag/\([^"<]*\)".*:\1:p' | head -n1)" ;;
+            marker) out="$(printf '%s' "$out" | head -n1 | tr -d ' \r')" ;;
+            api)    out="$(printf '%s' "$out" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)" ;;
+        esac
+        if [[ "$out" =~ ^v[0-9] ]]; then printf '%s' "$out"; return 0; fi
+    done
+    return 1
+}
+
+# bundle_workspace: a private directory with room for the ~24 MB bundle. /tmp
+# is often a small tmpfs, so /var/tmp is preferred when it is writable.
+bundle_workspace() {
+    local root=/var/tmp dir avail
+    [[ -d "$root" && -w "$root" ]] || root="${TMPDIR:-/tmp}"
+    dir="$(umask 077; mktemp -d "$root/quantum-agent-fetch.XXXXXX")" || return 1
+    avail="$(trun 5 df -Pk "$dir" 2>/dev/null | awk 'NR==2{print $4}')"
+    if [[ -n "$avail" ]] && (( avail < 65536 )); then
+        rm -rf -- "$dir"
+        warn "only ${avail}K free on $root — the bundle needs about 64MB"
+        return 1
+    fi
+    printf '%s' "$dir"
+}
+
+# One of the two unpackers; installed when both are missing (root only).
+bundle_unpacker() {
+    if ! have unzip && ! have python3; then
+        [[ $EUID -eq 0 ]] && have apt-get || return 1
+        info "unzip is missing — installing it"
+        DEBIAN_FRONTEND=noninteractive trun 180 apt-get -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 \
+            -o DPkg::Lock::Timeout=120 update -qq </dev/null >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive trun 300 apt-get -o DPkg::Lock::Timeout=120 \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+            install -y unzip </dev/null >/dev/null 2>&1 || true
+    fi
+    have unzip || have python3
+}
+
+# bundle_member ZIP MEMBER DEST: ONE member out of the bundle, by its path
+# below the bundle's top directory — the 61 MB tree is never unpacked.
+bundle_member() {
+    local rc=1
+    if have unzip; then
+        trun 60 unzip -q -p "$1" "*/$2" > "$3" 2>/dev/null && [[ -s "$3" ]] && rc=0
+    elif have python3; then
+        trun 120 python3 -I - "$1" "$2" "$3" <<'PY' && rc=0
+import sys, zipfile
+archive, suffix, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(archive) as bundle:
+    names = [n for n in bundle.namelist()
+             if n.count("/") == suffix.count("/") + 1 and n.endswith("/" + suffix)]
+    if len(names) != 1:
+        sys.exit(1)
+    with bundle.open(names[0]) as src, open(dest, "wb") as out:
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            out.write(chunk)
+PY
+    fi
+    return $rc
+}
+
+# bundle_verify BASE ZIP DIR: the bundle and its signed checksums downloaded
+# into DIR, then verified. rc 1 = could not download (network, filtered
+# GitHub); a bad hash or signature is fatal — never "offline".
+bundle_verify() { # base zip dir
+    local base="$1" zip="$2" dir="$3" want got
+    download "$base/$zip" "$dir/$zip" || return 1
+    download "$base/SHA256SUMS" "$dir/SHA256SUMS" || return 1
+    download "$base/SHA256SUMS.sig" "$dir/SHA256SUMS.sig" || return 1
+    want="$(trun 10 awk -v a="$zip" '$2==a || $2=="*"a {print $1}' "$dir/SHA256SUMS")"
+    [[ -n "$want" ]] || die "SHA256SUMS has no entry for $zip — nothing was installed"
+    got="$(trun 60 sha256sum "$dir/$zip" | awk '{print $1}')"
+    [[ "$got" == "$want" ]] \
+        || die "bundle sha256 MISMATCH for $zip (expected $want, got $got) — nothing was installed"
+    have openssl || die "openssl is required to verify the release signature — nothing was installed"
+    printf '%s\n' "$SIGNING_KEY" > "$dir/signing-public.pem"
+    trun 15 openssl pkeyutl -verify -rawin -pubin -inkey "$dir/signing-public.pem" \
+        -in "$dir/SHA256SUMS" -sigfile "$dir/SHA256SUMS.sig" >/dev/null 2>&1 \
+        || die "the release signature FAILED verification against the pinned release key — nothing was installed"
+    info "verified ${zip}: sha256 and ed25519 signature against the pinned release key"
+}
+
+# fetch_bundle_binary DEST: the agent binary out of the verified bundle.
+fetch_bundle_binary() { # dest
+    local arch; arch="$(arch_tag)"
+    [[ "$VERSION" =~ ^v[0-9][A-Za-z0-9.-]*$ ]] || die "bad version: $VERSION"
+    have openssl || die "openssl is required to verify the release signature — nothing was installed"
+    bundle_unpacker || die "need unzip or python3 to read the release bundle — nothing was installed"
+    local base="https://github.com/${PANEL_REPO}/releases/download/${VERSION}"
+    local zip="quantum-bundle-${VERSION}.zip" asset="quantum-agent-linux-${arch}"
+    local want got
+    info "release ${VERSION}: downloading ${zip} and its signed checksums"
+    FETCH_WORK="$(bundle_workspace)" || { FETCH_WORK=""; die "cannot get room for the release bundle"; }
+    if ! bundle_verify "$base" "$zip" "$FETCH_WORK"; then
+        rm -rf -- "$FETCH_WORK"; FETCH_WORK=""
+        die "cannot download ${zip} (network, disk space, or a filtered GitHub) — nothing was installed.
+  Offline: copy ${zip} to this host and run its install-agent.sh"
+    fi
+    if ! bundle_member "$FETCH_WORK/$zip" "bin/checksums.txt" "$FETCH_WORK/checksums.txt"; then
+        die "cannot read bin/checksums.txt from ${zip} — nothing was installed"
+    fi
+    want="$(trun 10 awk -v a="$asset" '$2==a || $2=="*"a {print $1}' "$FETCH_WORK/checksums.txt")"
+    [[ -n "$want" ]] || die "the bundle's checksums.txt has no entry for ${asset} — nothing was installed"
+    if ! bundle_member "$FETCH_WORK/$zip" "bin/$asset" "$1"; then
+        die "cannot extract ${asset} from ${zip} — nothing was installed"
+    fi
+    rm -rf -- "$FETCH_WORK"; FETCH_WORK=""
+    got="$(trun 60 sha256sum "$1" | awk '{print $1}')"
     [[ "$got" == "$want" ]] || die "checksum mismatch for $asset
   expected: $want
   got:      $got"
-    return 0
-}
-
-release_latest() {
-    local out
-    if have curl; then
-        out="$(trun 20 curl -fsSL "https://github.com/${REPO}/releases/latest" -o /dev/null -w '%{url_effective}' 2>/dev/null || true)"
-    else
-        out="$(trun 20 wget -qO- --max-redirect=0 "https://github.com/${REPO}/releases/latest" 2>/dev/null | grep -o 'tag/[^"]*' | head -1 || true)"
-    fi
-    out="${out##*/}"
-    [[ "$out" =~ ^v[0-9] ]] || return 1
-    printf '%s' "$out"
-}
-
-download() { # url dest
-    if have curl; then trun 300 curl -fsSL --retry 2 --connect-timeout 10 "$1" -o "$2"
-    else trun 300 wget -qO "$2" "$1"; fi
+    info "verified ${asset} against the bundle's signed checksums (${got:0:12}…)"
 }
 
 install_binary() {
@@ -658,8 +857,9 @@ check_install() {
 }
 
 # ---------------------------------------------------------------------------
-# verify_binary_only: checksum verification WITHOUT root/systemd (the
-# offline-bundle path: `--verify-only --binary ... --checksum ...`).
+# verify_binary_only: verification WITHOUT root/systemd and without installing
+# anything — `--verify-only` fetches the release bundle and verifies it,
+# `--verify-only --binary ... --checksum ...` checks local bytes offline.
 # ---------------------------------------------------------------------------
 verify_binary_only() {
     local arch; arch="$(arch_tag)"
@@ -676,25 +876,19 @@ verify_binary_only() {
         info "checksum verified: $src = $got"
         return 0
     fi
-    # No --binary: download from the release and verify (network needed).
+    # No --binary: the agent binary out of the verified release bundle
+    # (network needed). Nothing is installed and nothing stays behind.
     have curl || have wget || die "verify-only: need curl/wget (or pass --binary)"
     if [[ "$VERSION" == "latest" ]]; then
-        VERSION="$(release_latest)" || die "verify-only: cannot resolve the latest release tag"
+        VERSION="$(release_newest)" \
+            || die "verify-only: cannot resolve the newest release (GitHub unreachable or filtered?) — pass --version vX.Y.Z"
     fi
-    local url_base="https://github.com/${REPO}/releases/download/${VERSION}"
-    local asset="quantum-agent-linux-${arch}"
     src="$(mktemp -t quantum-verify.XXXXXX)"
-    download "$url_base/$asset" "$src" || die "verify-only: download failed: $asset"
-    local sums; sums="$(mktemp -t quantum-sums.XXXXXX)"
-    download "$url_base/checksums.txt" "$sums" || die "verify-only: download failed: checksums.txt"
-    want="$(trun 10 awk -v a="$asset" '$2==a || $2=="*"a {print $1}' "$sums")"
-    [[ -n "$want" ]] || die "verify-only: checksums.txt has no entry for $asset"
+    VERIFY_TMP="$src"
+    fetch_bundle_binary "$src"
     got="$(trun 60 sha256sum "$src" | awk '{print $1}')"
-    [[ "$got" == "$want" ]] \
-        || die "checksum mismatch for $asset
-  expected: $want
-  got:      $got"
-    info "checksum verified: $asset = $got"
+    rm -f -- "$src"; VERIFY_TMP=""
+    info "checksum verified: quantum-agent-linux-${arch} of ${VERSION} = $got"
 }
 
 # ---------------------------------------------------------------------------

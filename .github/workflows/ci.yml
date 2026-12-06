@@ -32,3 +32,15 @@ jobs:
         run: go test -count=1 ./...
       - name: Test (legacy tag)
         run: go test -count=1 -tags legacy ./...
+
+  installer-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Panel installer (menu, network, Dev tooling)
+        run: |
+          python3 -B tests/install_panel_menu_test.py
+          python3 -B tests/install_panel_network_test.py
+          python3 -B tests/test_dev_panel_installer.py
+      - name: Agent installer bootstrap (no root, no network)
+        run: bash tests/install_agent_bootstrap_test.sh
