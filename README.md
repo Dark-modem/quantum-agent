@@ -42,8 +42,11 @@ bash install-agent.sh --server https://<panel-host>/<base> --token <token>
 - Other options: `--name NAME`, `--role iran|foreign`, `--ssh-port N`,
   `--open PORT/tcp` (or `/udp`, may be repeated), `--enable-firewall`,
   `--with-fail2ban` and `--no-start`.
-- `--version vX.Y.Z` installs one exact release. `--dev` (or `--version dev`)
-  installs the newest Dev build — for a test server only.
+- `--version vX.Y.Z` installs one exact release. `--dev-build` (or
+  `--version dev`) installs the newest Dev build — for a test server only.
+  `--dev` fetches the `dev` branch's own installer and continues with it (a
+  script change needs no rebuild); the release a plain install gets is
+  unchanged.
 
 The script needs nothing else. A plain install takes the version meant to go
 out: the release marked **Latest**, or — until there is one — the newest
