@@ -401,7 +401,7 @@ SERVER_ARGS=(--server https://panel.example.test/base)
 
 OUTPUT="$(bash "$UNDER" --script-version 2>&1)"; RC=$?
 assert_rc 0 "--script-version exits 0"
-assert_has "…and names itself and its version" "install-agent.sh v1.3.4"
+assert_has "…and names itself and its version" "install-agent.sh v1.3.5"
 OUTPUT="$(bash "$UNDER" --help 2>&1)"; RC=$?
 assert_rc 0 "--help exits 0"
 assert_has "…shows the one-liner" \

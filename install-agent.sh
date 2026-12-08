@@ -43,7 +43,7 @@
 #   bash install-agent.sh --server https://<panel-host>[:7443]/<base> \
 #        (--token-file FILE | --token TOKEN | QUANTUM_ENROLL_TOKEN env) \
 #        [--name NAME] [--role iran|foreign] \
-#        [--version latest|dev|vX.Y.Z] [--dev] [--binary FILE [--checksum SHA256]] \
+#        [--version latest|dev|vX.Y.Z] [--dev|--dev-build] [--binary FILE [--checksum SHA256]] \
 #        [--ca-file FILE] \
 #        [--ssh-port N] [--open PORT[/tcp|/udp]]... [--enable-firewall] \
 #        [--with-fail2ban] [--no-start] [--check] [--yes]
@@ -57,8 +57,10 @@
 #     release workflow keeps it current; the public feed and then the API
 #     answer when that file is filtered;
 #   - a Dev build is never that version. Its tag is v0.0.0-dev.<date>.<sha>
-#     and every plain probe skips it; --dev (or --version dev) asks for the
-#     newest of them, and --version vX.Y.Z pins one release;
+#     and every plain probe skips it; --dev-build (or --version dev) asks for
+#     the newest of them, and --version vX.Y.Z pins one release;
+#     --dev instead fetches the dev branch's own installer and continues with
+#     it (owner's rule 2026-12-08: a script change needs no rebuild);
 #   - quantum-bundle-<version>.zip + SHA256SUMS + SHA256SUMS.sig;
 #   - the bundle's sha256 against SHA256SUMS, and SHA256SUMS against the
 #     ed25519 signature with the release key PINNED in this script (a key
@@ -128,7 +130,7 @@ export DEBIAN_FRONTEND=noninteractive
 SCRIPT_NAME="install-agent.sh"
 # The installer's OWN version — independent of the agent release it installs
 # (same contract as install-panel.sh; `--script-version` prints it).
-SCRIPT_VERSION="v1.3.4"
+SCRIPT_VERSION="v1.3.5"
 REPO="Dark-modem/quantum-agent"
 PANEL_REPO="Dark-modem/quantum-panel"   # the release line that ships the signed bundle
 SELF_URL="https://raw.githubusercontent.com/${REPO}/main/install-agent.sh"
@@ -180,6 +182,7 @@ download() {
 # ---------------------------------------------------------------------------
 SERVER="" TOKEN="" TOKEN_FILE="" NAME="" ROLE=""
 VERSION="latest" BINARY="" CHECKSUM="" CA_FILE=""
+DEV_SCRIPT=0   # --dev: fetch the dev branch's own installer and continue with it
 CA_STORE_TOOL="" CA_STORE_DIR="" PANEL_TLS_WHY=""
 SSH_PORT="" ENABLE_FIREWALL=0 WITH_FAIL2BAN=0 NO_START=0 CHECK_ONLY=0 VERIFY_ONLY=0 ASSUME_YES=0
 OPEN_RULES=()
@@ -187,7 +190,7 @@ UNINSTALL=0 PURGE=0 UPGRADE=0 UNPIN=0
 STAGED_COPY=""   # internal: the private copy this script was re-run from
 ORIG_ARGS=("$@")
 
-usage() { sed -n '3,122p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,124p' "$0" | grep -E '^#' | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -197,7 +200,8 @@ while [[ $# -gt 0 ]]; do
         --name)          NAME="${2:-}"; shift 2;;
         --role)          ROLE="${2:-}"; shift 2;;
         --version)       VERSION="${2:-}"; shift 2;;
-        --dev)           VERSION="dev"; shift;;   # the newest Dev build (see "Release acquisition")
+        --dev)           DEV_SCRIPT=1; shift;;   # the dev branch's own installer
+        --dev-build)     VERSION="dev"; shift;;   # the newest Dev build (see "Release acquisition")
         --binary)        BINARY="${2:-}"; shift 2;;
         --checksum)      CHECKSUM="${2:-}"; shift 2;;
         --ca-file)       CA_FILE="${2:-}"; shift 2;;
@@ -219,6 +223,36 @@ while [[ $# -gt 0 ]]; do
         *) die "unknown argument: $1 (see --help)";;
     esac
 done
+
+# ---------------------------------------------------------------------------
+# --dev: the dev branch's OWN installer (owner's rule 2026-12-08 — a script
+# change needs no rebuild, so the dev script is fetched and continued with;
+# the release a plain install gets is unchanged). The fetched copy runs
+# WITHOUT --dev and QUANTUM_DEV_SCRIPT=1 keeps a second fetch from ever
+# starting: a dev installer that is already running simply installs.
+# An answer that is not the installer is never run.
+# ---------------------------------------------------------------------------
+if (( DEV_SCRIPT )); then
+    if [[ "${QUANTUM_DEV_SCRIPT:-}" == 1 ]]; then
+        info "already the dev branch installer ($SCRIPT_VERSION) — continuing"
+    else
+        DEV_SH_URL="https://raw.githubusercontent.com/${REPO}/dev/install-agent.sh"
+        have curl || have wget || die "cannot fetch the dev branch installer (no curl, no wget)"
+        DEV_SELF="$(mktemp -t quantum-agent-dev-install.XXXXXX.sh)" \
+            || die "cannot create a temp file for the dev branch installer"
+        download "$DEV_SH_URL" "$DEV_SELF" || die "cannot fetch the dev branch installer ($DEV_SH_URL).
+  Nothing was changed. Run the plain command for the current release, or --dev-build for a published Dev build."
+        grep -Fq 'SCRIPT_NAME="install-agent.sh"' "$DEV_SELF" \
+            || die "the answer from $DEV_SH_URL is not the installer (filtered, or the file moved) — nothing was changed"
+        DEV_VER="$(sed -n 's/^SCRIPT_VERSION="\(.*\)"$/\1/p' "$DEV_SELF" | head -n1 || true)"
+        info "switching to the dev branch installer ${DEV_VER:-(version unknown)}"
+        DEV_ARGS=()
+        for dev_arg in ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; do
+            [[ "$dev_arg" == --dev ]] || DEV_ARGS+=("$dev_arg")
+        done
+        QUANTUM_DEV_SCRIPT=1 exec bash "$DEV_SELF" ${DEV_ARGS[@]+"${DEV_ARGS[@]}"}
+    fi
+fi
 
 [[ -n "$SERVER" || $CHECK_ONLY -eq 1 || $VERIFY_ONLY -eq 1 || $UNINSTALL -eq 1 || $UPGRADE -eq 1 || $UNPIN -eq 1 ]] || die "--server is required (or use --check / --verify-only / --uninstall / --upgrade / --unpin)"
 if [[ -n "$BINARY" && -z "$CHECKSUM" && -f "${BINARY}.sha256" ]]; then
@@ -375,7 +409,7 @@ fetch_binary() { # dest
             || die "cannot resolve the version a plain install gets (GitHub unreachable or filtered?) — pass --version vX.Y.Z, or use --binary with --checksum"
     elif [[ "$VERSION" == "dev" ]]; then
         VERSION="$(release_newest_dev)" \
-            || die "cannot resolve the newest Dev build (none published yet, or GitHub unreachable or filtered?) — pass --version vX.Y.Z, or use --binary with --checksum"
+            || die "cannot resolve the newest Dev build (none published yet, or GitHub unreachable or filtered?) — pass --dev for the dev branch's own installer, --version vX.Y.Z, or use --binary with --checksum"
     fi
     fetch_bundle_binary "$dest"
 }

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # install_agent_release_states_test.sh — what a plain install resolves and
-# what --dev resolves, under the publication rule of 2026-12-06: the version
-# file on raw names the version a plain install gets (the release marked
-# Latest, or the newest pre-release until there is one); a Dev build (tag
-# v0.0.0-dev.<date>.<sha>) is never it. The real functions of install-agent.sh
-# and the real release_tag of the console, against a fake network; the
-# command line itself for --dev. No root, no network.
+# what --dev-build resolves, under the publication rule of 2026-12-06: the
+# version file on raw names the version a plain install gets (the release
+# marked Latest, or the newest pre-release until there is one); a Dev build
+# (tag v0.0.0-dev.<date>.<sha>) is never it. The real functions of
+# install-agent.sh and the real release_tag of the console, against a fake
+# network; the command line itself for --dev-build and for --dev (the dev
+# branch's own installer). No root, no network.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -102,6 +103,9 @@ case "$url" in
     */releases.atom) cat "$ORIGIN/releases.atom" ;;
     */latest-release.txt) cat "$ORIGIN/latest-release.txt" ;;
     *api.github.com/repos/*) cat "$ORIGIN/releases" ;;
+    *quantum-agent/dev/install-agent.sh)
+        if [[ -n "${DEV_JUNK:-}" ]]; then printf '<html>404: Not Found</html>\n' > "$out"; exit 0; fi
+        cp "$ORIGIN/dev-install-agent.sh" "$out" ;;
     *) exit 22 ;;
 esac
 MOCK
@@ -194,7 +198,7 @@ assert_out "$BETA" "a version file without a tag → the feed"
 lib_run -- 'release_newest'
 assert_out "$BETA" "an empty version file → the feed"
 
-echo "# --dev: the newest Dev build"
+echo "# --dev-build: the newest Dev build"
 fixtures "$LATEST" "$DEV" "$BETA" "$LATEST"
 lib_run -- 'release_newest_dev'
 assert_rc 0 "a Dev build exists → its tag"
@@ -233,7 +237,7 @@ assert_out "$BETA" "a folded feed → the feed's first tag that is not a Dev bui
 lib_run "FAIL_URLS=latest-release.txt releases.atom" -- 'release_newest'
 assert_out "$BETA" "a folded API listing → the API's first tag that is not a Dev build"
 lib_run -- 'release_newest_dev'
-assert_out "$DEV" "--dev → the newest Dev build of a folded feed"
+assert_out "$DEV" "--dev-build → the newest Dev build of a folded feed"
 lib_run FAIL_URLS=releases.atom -- 'release_newest_dev'
 assert_out "$DEV" "…and of a folded API listing"
 lib_run FAIL_URLS=latest-release.txt -- 'release_tag'
@@ -258,10 +262,10 @@ assert_rc 1 "neither curl nor wget → no version"
 echo "# the command line"
 run_cli -- --script-version
 assert_rc 0 "--script-version"
-assert_out "install-agent.sh v1.3.4" "…names the installer's own version"
+assert_out "install-agent.sh v1.3.5" "…names the installer's own version"
 run_cli -- --help
 assert_rc 0 "--help"
-assert_has "…shows --dev" "[--dev]"
+assert_has "…shows --dev" "[--dev|--dev-build]"
 assert_has "…and the three things --version takes" "--version latest|dev|vX.Y.Z"
 assert_has "…and says a Dev build is never a plain install's version" "a Dev build is never that version"
 
@@ -273,8 +277,8 @@ asked "…and asked GitHub for the version file only" "latest-release.txt"
 not_asked "…not for the feed" "releases.atom"
 not_asked "…nor the API" "api.github.com"
 
-run_cli -- --dev --verify-only
-assert_rc 1 "--dev --verify-only stops at the same place"
+run_cli -- --dev-build --verify-only
+assert_rc 1 "--dev-build --verify-only stops at the same place"
 assert_has "…after resolving the newest Dev build" "release $DEV: downloading"
 asked "…found in the feed" "releases.atom"
 not_asked "…without consulting the version file" "latest-release.txt"
@@ -282,10 +286,39 @@ not_asked "…without consulting the version file" "latest-release.txt"
 run_cli -- --version dev --verify-only
 assert_has "--version dev is the same request" "release $DEV: downloading"
 
-run_cli "FAIL_URLS=releases.atom api.github.com" -- --dev --verify-only
-assert_rc 1 "--dev with feed and API filtered → an error"
+run_cli "FAIL_URLS=releases.atom api.github.com" -- --dev-build --verify-only
+assert_rc 1 "--dev-build with feed and API filtered → an error"
 assert_has "…that says no Dev build could be resolved" "cannot resolve the newest Dev build"
 not_asked "…and nothing was downloaded" "releases/download"
+
+# --dev: the dev branch's OWN installer (owner's rule 2026-12-08 — a script
+# change needs no rebuild). It is fetched once and continued with; the release
+# a plain install gets is unchanged, and an answer that is not the installer
+# is never run.
+echo "# --dev: the dev branch's own installer"
+cp "$SCRIPT" "$ORIGIN/dev-install-agent.sh"
+dev_url="quantum-agent/dev/install-agent.sh"
+run_cli -- --dev --verify-only
+assert_rc 1 "--dev continues with the dev branch installer"
+assert_has "…and says which one it switched to" "switching to the dev branch installer v1.3.5"
+assert_has "…which then resolves the version file's tag" "release $LATEST: downloading"
+asked "…after fetching the dev installer" "$dev_url"
+[ "$(command grep -c -F -- "$dev_url" "$LOG")" -eq 1 ] && ok "…exactly once (never a loop)" \
+    || fail "…exactly once (never a loop)" "asked: $(tr '\n' ' ' < "$LOG")"
+run_cli -- --dev --version "$BETA" --verify-only
+assert_has "--dev keeps an explicit version pin" "release $BETA: downloading"
+run_cli QUANTUM_DEV_SCRIPT=1 -- --dev --verify-only
+assert_rc 1 "an installer that is already the dev one does not fetch again"
+assert_has "…and says so" "already the dev branch installer"
+not_asked "…and made no dev request at all" "$dev_url"
+run_cli "FAIL_URLS=$dev_url" -- --dev --verify-only
+assert_rc 1 "--dev refuses when the dev branch installer cannot be fetched"
+assert_has "…with a clear message" "cannot fetch the dev branch installer"
+not_asked "…and downloads nothing" "releases/download"
+run_cli DEV_JUNK=1 -- --dev --verify-only
+assert_rc 1 "--dev refuses an answer that is not the installer"
+assert_has "…and says so" "is not the installer"
+not_asked "…and downloads nothing" "releases/download"
 
 run_cli "FAIL_URLS=latest-release.txt releases.atom api.github.com" -- --verify-only
 assert_rc 1 "a plain install with all three filtered → an error"
