@@ -5,6 +5,7 @@ package agent
 // their own tests (matrix_instances_test.go & co. are unchanged).
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"strings"
@@ -49,6 +50,30 @@ func TestAgentEnginesRegistry(t *testing.T) {
 	}
 	if err := reg.Register(NewMatrixDriver()); err == nil {
 		t.Fatal("duplicate matrix registration accepted")
+	}
+}
+
+// TestMatrixDriverUninstallRemovesOwnedInstances pins the disable path:
+// Uninstall removes every owned Matrix instance (dir, state file, unit)
+// and is a harmless no-op on a clean agent.
+func TestMatrixDriverUninstallRemovesOwnedInstances(t *testing.T) {
+	matrixInstanceLab(t)
+	d := NewMatrixDriver()
+	if err := d.Uninstall(context.Background()); err != nil {
+		t.Fatalf("clean-agent uninstall: %v", err)
+	}
+	in := matrixLegacyInstance()
+	st := matrixState{Enabled: true, Network: in.network(), Role: "hub", Family: "ipv4", Port: freeUDPPort(t), Addr: "203.0.113.10", Ports: []int{freeUDPPort(t)}, Name: "main", IP: in.hubIP()}
+	if err := matrixSetup(in, st, ""); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if err := d.Uninstall(context.Background()); err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+	for _, p := range []string{matrixStatePathOf(in), matrixUnitPathOf(in), matrixDirOf(in)} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists after uninstall (err=%v)", p, err)
+		}
 	}
 }
 

@@ -169,10 +169,26 @@ func (d *MatrixDriver) Counters(inst engine.Instance) engine.Counters {
 	return engine.Counters{WireRx: c.Rx, WireTx: c.Tx, WireKnown: true}
 }
 
-// Uninstall implements engine.Driver: a no-op — Matrix state is
-// controller-driven (desired apply/remove), and removing tinc would
-// break provisioning for re-enabled instances.
-func (d *MatrixDriver) Uninstall(ctx context.Context) error { return nil }
+// Uninstall implements engine.Driver: remove every Matrix instance this
+// agent owns (units, interfaces, firewall chains, state) — the same
+// cleanup a tunnel delete runs. The system tinc package is deliberately
+// NOT removed: it is a shared system tool, and re-enabling Matrix must
+// work without an apt round-trip. Called by the engine manager only
+// when no Matrix tunnel is running and Matrix is no longer desired.
+func (d *MatrixDriver) Uninstall(ctx context.Context) error {
+	matrixMu.Lock()
+	defer matrixMu.Unlock()
+	for _, in := range matrixInstances() {
+		st := loadMatrixInstance(in)
+		if st.Network == "" && !st.Enabled {
+			continue // no owned instance here — leave any legacy network alone
+		}
+		if err := matrixRemove(in, st); err != nil {
+			return fmt.Errorf("matrix uninstall %s: %w", in.ID, err)
+		}
+	}
+	return nil
+}
 
 // Compile-time check.
 var _ engine.Driver = (*MatrixDriver)(nil)
