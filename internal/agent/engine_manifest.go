@@ -131,9 +131,16 @@ func engineResolveArtifact(entries []engineManifestEntry, engine, goarch string)
 // engine_params triple as the fallback. Either way the caller verifies
 // sha256+ed25519 against the build-pinned key before anything runs.
 // manifestOK reports which path produced the pin (for logs/tests).
+//
+// When NEITHER path yields a pin the returned error names the real cause
+// (the manifest fetch failure and/or the missing entry, plus the pinned
+// failure) — never the pinned template error alone: for an idle enabled
+// engine (no tunnel params at all) that template error was the whole
+// message and sent operators chasing a template that was never theirs.
 func engineArtifactPin(ctx context.Context, ident agentIdentity, engine string,
 	pinned func() (name, sha256Hex, sigB64 string, err error)) (name, sha256Hex, sigB64 string, manifestOK bool, err error) {
-	if entries, merr := engineManifestGet(ctx, ident, engine, runtime.GOARCH); merr == nil {
+	entries, merr := engineManifestGet(ctx, ident, engine, runtime.GOARCH)
+	if merr == nil {
 		if e, ok := engineResolveArtifact(entries, engine, runtime.GOARCH); ok {
 			return e.Artifact, e.SHA256, e.Signature, true, nil
 		}
@@ -141,5 +148,12 @@ func engineArtifactPin(ctx context.Context, ident agentIdentity, engine string,
 		// to the pinned path (an operator may ship pins without uploading).
 	}
 	n, s, sig, perr := pinned()
-	return n, s, sig, false, perr
+	if perr == nil {
+		return n, s, sig, false, nil
+	}
+	arch := runtime.GOARCH
+	if merr != nil {
+		return "", "", "", false, fmt.Errorf("no signed artifact for %s/%s in panel manifest (%v) and no pinned artifact in desired params (%v)", engine, arch, merr, perr)
+	}
+	return "", "", "", false, fmt.Errorf("no signed artifact for %s/%s in panel manifest and no pinned artifact in desired params (%v)", engine, arch, perr)
 }

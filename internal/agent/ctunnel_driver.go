@@ -137,6 +137,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2386,8 +2387,15 @@ func (d *CtunnelDriver) Describe() engine.EngineInfo {
 // an enabled flag. Returns a real error when the artifact cannot be fetched or
 // verified — a silent success made the panel report «installed» with nothing
 // on disk. Start still resolves its own exact pins from the tunnel params.
+//
+// An idle enabled engine has NO tunnel and therefore NO EngineParams at all
+// (protocol EngineSpec carries only {ID, Enabled}), so the pin comes from
+// the panel manifest alone: empty params would surface the misleading
+// "artifact template must contain {arch}" whenever the manifest had no
+// usable entry. ctEnsureBinary now treats a resolved manifest entry as
+// authoritative for BOTH the pin and the cache version.
 func (d *CtunnelDriver) EnsureBinary(ctx context.Context) (string, error) {
-	return ctEnsureBinary(ctx, ctunnelParams{Version: ctPinnedVersion})
+	return ctEnsureBinary(ctx, ctunnelParams{})
 }
 
 func (d *CtunnelDriver) Validate(params json.RawMessage) error {
@@ -2409,6 +2417,13 @@ func ctEnvPath(tunnelID string) string {
 // ctEnsureBinary: manifest-first (engine "ctunnel"), pinned fallback —
 // the wstunnel shape. The artifact carries the THREE v2 binaries; the
 // agent extracts only ctunnel-engine.
+//
+// Version/cache-dir semantics: a resolved MANIFEST entry is authoritative
+// for the cache version too — a newly uploaded artifact lands in
+// bin/<its version>/, never in the pinned-version dir. The pinned path
+// keeps the params version as the cache key. With empty params (the
+// idle-enable path) only the manifest can resolve, and a manifest miss
+// fails with the combined clear error, never the template error.
 func ctEnsureBinary(ctx context.Context, p ctunnelParams) (string, error) {
 	key := strings.TrimSpace(engineArtifactPubKeyB64)
 	if key == "" {
@@ -2421,6 +2436,16 @@ func ctEnsureBinary(ctx context.Context, p ctunnelParams) (string, error) {
 	if !ok || strings.TrimSpace(ident.Server) == "" {
 		return "", fmt.Errorf("ctunnel: no controller identity — cannot fetch engine artifact (fail closed)")
 	}
+	// Resolve the entry first so its Version can key the cache dir; the
+	// pinned triple stays the fallback (engineArtifactPin re-fetches and
+	// re-resolves — one extra manifest GET per install, none on a cache
+	// hit above; acceptable for a bounded, already-authenticated call).
+	version := strings.TrimSpace(p.Version)
+	if entries, merr := engineManifestGet(ctx, ident, ctunnelID, runtime.GOARCH); merr == nil {
+		if e, ok := engineResolveArtifact(entries, ctunnelID, runtime.GOARCH); ok && strings.TrimSpace(e.Version) != "" {
+			version = strings.TrimSpace(e.Version)
+		}
+	}
 	name, sha256Hex, sigB64, viaManifest, err := engineArtifactPin(ctx, ident, ctunnelID,
 		func() (string, string, string, error) { return p.ctArtifactPin() })
 	if err != nil {
@@ -2430,7 +2455,7 @@ func ctEnsureBinary(ctx context.Context, p ctunnelParams) (string, error) {
 	if viaManifest {
 		downloadURL = engineManifestFileURL(ident, name)
 	}
-	dir := ctBinDir(p.Version)
+	dir := ctBinDir(version)
 	if engineCacheHit(dir, sha256Hex, []string{"ctunnel-engine"}) {
 		return dir, nil
 	}
