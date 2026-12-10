@@ -22,6 +22,7 @@ NGINX_SITE="${QUANTUM_NGINX_SITE:-/etc/nginx/sites-available/quantum-panel.conf}
 PANEL_DIR="${QUANTUM_PANEL_DIR:-/etc/quantum-panel}"
 BIN="${QUANTUM_PANEL_BIN:-/usr/local/bin/quantum-panel}"
 PANEL_UNIT="quantum-panel.service"
+AGENT_UNIT="gre-agent.service"   # legacy unit name kept by the agent installer
 STORED_INSTALLER="${PANEL_DIR}/install-panel.sh"
 LOGIN_URL_FILE="${PANEL_DIR}/initial-login-url"
 
@@ -474,13 +475,19 @@ do_logs() {
     fi
     if [[ $# -ge 2 && "${2:-}" == "-f" ]]; then follow=1; fi
     have journalctl || { warn "journalctl not found on this host"; return 1; }
+    # An agent host runs no panel: read the agent's journal there instead of
+    # printing nothing for a unit that does not exist.
+    local unit="$PANEL_UNIT"
+    if ! systemctl cat "$PANEL_UNIT" >/dev/null 2>&1 && systemctl cat "$AGENT_UNIT" >/dev/null 2>&1; then
+        unit="$AGENT_UNIT"
+    fi
     if [[ $follow -eq 1 ]]; then
-        info "following $PANEL_UNIT (Ctrl-C stops)"
-        journalctl -u "$PANEL_UNIT" -n "$n" -f --no-pager -o short-iso || return $?
+        info "following $unit (Ctrl-C stops)"
+        journalctl -u "$unit" -n "$n" -f --no-pager -o short-iso || return $?
         return 0
     fi
-    trun 30 journalctl -u "$PANEL_UNIT" -n "$n" --no-pager -o short-iso 2>/dev/null ||
-        warn "journalctl returned nothing for $PANEL_UNIT"
+    trun 30 journalctl -u "$unit" -n "$n" --no-pager -o short-iso 2>/dev/null ||
+        warn "journalctl returned nothing for $unit"
 }
 
 do_update() (
