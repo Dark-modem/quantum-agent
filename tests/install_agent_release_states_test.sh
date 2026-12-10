@@ -262,7 +262,7 @@ assert_rc 1 "neither curl nor wget → no version"
 echo "# the command line"
 run_cli -- --script-version
 assert_rc 0 "--script-version"
-assert_out "install-agent.sh v1.3.5" "…names the installer's own version"
+assert_out "install-agent.sh v1.3.6" "…names the installer's own version"
 run_cli -- --help
 assert_rc 0 "--help"
 assert_has "…shows --dev" "[--dev|--dev-build]"
@@ -300,7 +300,7 @@ cp "$SCRIPT" "$ORIGIN/dev-install-agent.sh"
 dev_url="quantum-agent/dev/install-agent.sh"
 run_cli -- --dev --verify-only
 assert_rc 1 "--dev continues with the dev branch installer"
-assert_has "…and says which one it switched to" "switching to the dev branch installer v1.3.5"
+assert_has "…and says which one it switched to" "switching to the dev branch installer v1.3.6"
 assert_has "…which then resolves the version file's tag" "release $LATEST: downloading"
 asked "…after fetching the dev installer" "$dev_url"
 [ "$(command grep -c -F -- "$dev_url" "$LOG")" -eq 1 ] && ok "…exactly once (never a loop)" \
