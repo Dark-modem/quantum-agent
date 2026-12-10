@@ -33,6 +33,11 @@ type Manager struct {
 	// instances (install on enable); a desired-disabled engine uninstalls
 	// as soon as it is idle.
 	desiredEnabled map[string]bool
+	// swept marks desired-disabled engines already checked for leftovers in
+	// this process run: a disabled engine must not exist on the host even
+	// when THIS run did not install it (a leftover from an earlier run, or
+	// one installed by hand). Sweeping once per run keeps the cost bounded.
+	swept map[string]bool
 	// desiredInstances counts unique enabled tunnel IDs from the last desired
 	// document, including instances that failed to start.
 	desiredInstances map[string]int
@@ -65,6 +70,7 @@ func NewManager(reg *Registry) *Manager {
 		running:         map[string]runSlot{},
 		installed:       map[string]bool{},
 		desiredEnabled:  map[string]bool{},
+		swept:           map[string]bool{},
 		lastEngineError: map[string]string{},
 	}
 }
@@ -194,6 +200,10 @@ func (m *Manager) Reconcile(ctx context.Context, engines []EngineSpec, tunnels [
 		m.installed[id] = true
 		m.clearEngineError(id)
 	}
+	// A DESIRED-DISABLED engine must not exist at all, not only when this
+	// run installed it: an idle leftover is removed once, so «uninstall»
+	// really empties the host instead of just flipping a flag.
+	m.sweepDisabled(ctx, tunnels, &res)
 	for _, id := range m.idleInstalledLocked() {
 		if m.desiredEnabled[id] {
 			continue
@@ -371,6 +381,39 @@ func (m *Manager) ValidateAll(specs []TunnelSpec) []error {
 func (m *Manager) EngineRegistered(id string) bool {
 	_, ok := m.reg.Driver(id)
 	return ok
+}
+
+// sweepDisabled removes desired-disabled engines that are idle once per run,
+// whether or not this run installed them. Skipped engines stay unmarked, so a
+// later pass retries after their tunnels stop. Caller holds m.mu.
+func (m *Manager) sweepDisabled(ctx context.Context, tunnels []TunnelSpec, res *ReconcileResult) {
+	busy := map[string]bool{}
+	for _, slot := range m.running {
+		busy[BaseEngineID(slot.drv.ID())] = true
+	}
+	for _, t := range tunnels {
+		if t.Enabled {
+			busy[BaseEngineID(t.Engine)] = true
+		}
+	}
+	for _, id := range sortedDesired(m.desiredEnabled) {
+		if m.desiredEnabled[id] || m.swept[id] || busy[id] {
+			continue
+		}
+		drv, ok := m.reg.Driver(id)
+		if !ok {
+			m.swept[id] = true // nothing to sweep; never retry an unknown id
+			continue
+		}
+		if err := drv.Uninstall(ctx); err != nil {
+			m.noteEngineError(id, fmt.Sprintf("uninstall: %v", err))
+			continue
+		}
+		delete(m.installed, id)
+		m.clearEngineError(id)
+		m.swept[id] = true
+		res.Uninstalled = append(res.Uninstalled, id)
+	}
 }
 
 // maybeUninstall uninstalls the engine when no instance of it runs
