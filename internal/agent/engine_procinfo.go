@@ -232,20 +232,38 @@ var _ sync.Locker = (*sync.Mutex)(nil)
 // protocol's engine_status report (Phase 11): installation state from
 // the manager, version/bytes from the BinaryInfoer dispatch.
 func agentEngineStatusReportV2(mgr *engine.Manager) []protocol.EngineStatusReport {
-	out := make([]protocol.EngineStatusReport, 0, 4)
-	for _, es := range mgr.EnginesStatus() {
-		r := protocol.EngineStatusReport{
-			Engine:    es.Engine,
-			Installed: es.Installed,
-			Instances: es.Instances,
-			LastError: truncateReportDetail(es.LastError),
+	out := make([]protocol.EngineStatusReport, 0, 8)
+	seen := map[string]bool{}
+	add := func(engineID string, installed bool, instances int, lastError string) {
+		if engineID == "" || seen[engineID] {
+			return
 		}
-		r.Enabled = mgr.EngineDesired(es.Engine)
-		if version, bytes, ok := engineBinaryInfoReport(es.Engine); ok {
+		seen[engineID] = true
+		r := protocol.EngineStatusReport{
+			Engine:    engineID,
+			Installed: installed,
+			Instances: instances,
+			LastError: truncateReportDetail(lastError),
+		}
+		r.Enabled = mgr.EngineDesired(engineID)
+		if version, bytes, ok := engineBinaryInfoReport(engineID); ok {
 			r.Version = version
 			r.BytesOnDisk = bytes
 		}
 		out = append(out, r)
+	}
+	for _, es := range mgr.EnginesStatus() {
+		add(es.Engine, es.Installed, es.Instances, es.LastError)
+	}
+	// An engine the desired document still names but the manager no longer
+	// has (disabled and swept, or uninstalled) must arrive as installed=false.
+	// The panel upserts these rows and never clears one from silence, so a
+	// matrix the agent really removed kept its «installed» card forever.
+	for _, id := range mgr.DesiredEngines() {
+		if seen[id] || !mgr.EngineRegistered(id) {
+			continue
+		}
+		add(id, mgr.EngineInstalled(id), 0, "")
 	}
 	return out
 }

@@ -551,6 +551,16 @@ func (m *Manager) EngineInstalled(engineID string) bool {
 	return m.installed[engineID]
 }
 
+// DesiredEngines lists every engine the latest desired document named,
+// enabled or not (sorted). The engine report uses it to keep a row for an
+// engine the manager no longer holds: the panel upserts these rows and has
+// no other way to learn that an uninstalled engine is gone.
+func (m *Manager) DesiredEngines() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return sortedDesired(m.desiredEnabled)
+}
+
 // EngineDesired reports the latest desired enabled-flag for an engine
 // (false before the first Reconcile).
 func (m *Manager) EngineDesired(engineID string) bool {
