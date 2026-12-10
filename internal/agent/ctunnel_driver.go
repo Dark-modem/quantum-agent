@@ -2380,9 +2380,15 @@ func (d *CtunnelDriver) Describe() engine.EngineInfo {
 	return engine.EngineInfo{ID: ctunnelID, Version: cachedInstalledVersion(), ParamsSchema: raw}
 }
 
-// EnsureBinary: the download happens in Start via ctEnsureBinary
-// (manifest-first, pinned fallback) with the resolved coordinates.
-func (d *CtunnelDriver) EnsureBinary(ctx context.Context) (string, error) { return "", nil }
+// EnsureBinary installs the engine binary for an ENABLED core, before any
+// tunnel names a method: the enable action must leave a real binary on the
+// host (so a benchmark can start an instance with no saved tunnel), not only
+// an enabled flag. Returns a real error when the artifact cannot be fetched or
+// verified — a silent success made the panel report «installed» with nothing
+// on disk. Start still resolves its own exact pins from the tunnel params.
+func (d *CtunnelDriver) EnsureBinary(ctx context.Context) (string, error) {
+	return ctEnsureBinary(ctx, ctunnelParams{Version: ctPinnedVersion})
+}
 
 func (d *CtunnelDriver) Validate(params json.RawMessage) error {
 	var p ctunnelParams
