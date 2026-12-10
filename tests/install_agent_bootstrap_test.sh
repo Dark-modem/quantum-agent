@@ -218,7 +218,8 @@ for f in info warn die have trun download cleanup arch_tag release_newest releas
          bundle_workspace \
          bundle_unpacker bundle_member bundle_verify fetch_bundle_binary fetch_binary install_binary \
          panel_tls_probe panel_tls panel_untrusted_help panel_ca_store panel_ca_refresh \
-         panel_ca_trust panel_ca_step panel_ca_untrust enroll normalize_server_url agent_unpin; do
+         panel_ca_trust panel_ca_step panel_ca_untrust enroll normalize_server_url agent_unpin \
+         write_unit legacy_unit_present quantum_unit_live migrate_legacy_unit rollback_legacy_unit start_service; do
     fn "$f" >> "$LIB"
 done
 PREAMBLE="$WORK/preamble.sh"
@@ -704,6 +705,150 @@ PANEL_TLS=public ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_re
 assert_rc 0 "a panel behind a domain needs no CA: verified, then forgotten"
 assert_has "…the panel is verified" "certificate is verified on this host"
 assert_true "…the trust store is left alone" "" store_clean
+
+# ===========================================================================
+echo "# legacy unit migration: gre-agent.service -> quantum-agent.service (2026-12-10 --upgrade outage)"
+# The failure this pins: on --upgrade of a legacy host the installer removed
+# the legacy unit before the new one existed or ran, so the host was left
+# with no unit at all. The order must be: snapshot legacy -> write the new
+# unit -> daemon-reload -> start the new unit -> VERIFY it active -> only
+# then stop/disable/remove the legacy. Any failure rolls back to the legacy
+# unit (restored from its .bak) and VERIFIES it active before dying.
+mig_sys() { # fake systemctl for the migration cases: journals every call,
+            # answers is-active from $ACTIVE, and fails daemon-reload when
+            # FAIL_RELOAD=1 (enable/restart always succeed). It must be an
+            # executable on PATH: the real functions run systemctl through
+            # trun (timeout), which execs the binary and never sees a shell
+            # function named systemctl.
+    cat > "$1" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$MIG_RECORD"
+case "$1" in
+    daemon-reload) [[ "${MIG_FAIL_RELOAD:-0}" -eq 0 ]] ;;
+    is-active) last="${!#}"; [[ " ${ACTIVE:-} " == *" $last "* ]] ;;
+    *) exit 0 ;;
+esac
+FAKE
+    chmod 700 "$1"
+}
+mig_setup() { # dir — BIN, AGENT_DIR, UNIT and LEGACY_UNIT inside it, plus a
+              # legacy unit and an old binary as a legacy host has them
+    mig_dir="$1"; mkdir -p "$mig_dir"
+    printf '# legacy gre-agent unit (fixture)\n' > "$mig_dir/gre-agent.service"
+    printf 'old-agent-binary\n' > "$mig_dir/quantum-agent"
+    chmod 755 "$mig_dir/quantum-agent"
+    mig_record="$mig_dir/systemctl.log"; : > "$mig_record"
+    mig_sys "$mig_dir/systemctl"
+}
+mig_run() { # [ENV=...]... -- operation
+    local -a envs=()
+    local mig_active="quantum-agent.service gre-agent.service" fail_reload=0 a
+    while [[ "${1:-}" != -- && $# -gt 0 ]]; do
+        a="$1"; shift
+        case "$a" in
+            mig_active=*) mig_active="${a#mig_active=}" ;;
+            FAIL_RELOAD=*) fail_reload="${a#FAIL_RELOAD=}" ;;
+            *) envs+=("$a") ;;
+        esac
+    done
+    [[ "${1:-}" == -- ]] && shift
+    envs+=("BIN=$mig_dir/quantum-agent" "AGENT_DIR=$mig_dir/etc" \
+           "UNIT=$mig_dir/quantum-agent.service" "LEGACY_UNIT=$mig_dir/gre-agent.service" \
+           "MIG_RECORD=$mig_record" "PATH=$mig_dir:$PATH" "NO_START=0" \
+           "ACTIVE=$mig_active" \
+           "MIG_FAIL_RELOAD=$fail_reload")
+    set +e
+    OUTPUT="$(env TEST_UID="${TEST_UID:-$EUID}" "${envs[@]}" \
+               bash -c "$(cat "$PREAMBLE" "$LIB")"$'\n'"$1" 2>&1)"; RC=$?
+    set -e
+}
+mig_seq() { tr '\n' ';' < "$mig_record"; }
+mig_expect() { # name expected-sequence — compares the journaled systemctl calls
+    local got; got="$(mig_seq)"
+    if [[ "$got" == "$2" ]]; then ok "$1"; else fail "$1" "expected [$2] got [$got]"; fi
+}
+mig_units_end() { # quantum unit present, legacy unit gone ("quantum"); the
+                  # mirror ("legacy"); or either file present ("any")
+    case "$1" in
+        quantum) [[ -f "$mig_dir/quantum-agent.service" && ! -e "$mig_dir/gre-agent.service" ]] ;;
+        legacy)  [[ -f "$mig_dir/gre-agent.service" && ! -e "$mig_dir/quantum-agent.service" ]] ;;
+        any)     [[ -f "$mig_dir/quantum-agent.service" || -f "$mig_dir/gre-agent.service" ]] ;;
+    esac
+}
+mig_active_ok() { # the journal shows a successful is-active of the one live unit
+    grep -qx "is-active --quiet $1" "$mig_record"
+}
+
+# a) --upgrade on a legacy host: the new unit is written and VERIFIED before
+#    the legacy is stopped, disabled and removed.
+mig_setup "$WORK/mig-ok"
+mig_run -- "migrate_legacy_unit"
+assert_rc 0 "legacy upgrade: migration succeeds"
+assert_has "...and says the new unit runs the agent" "quantum-agent.service now runs the agent"
+mig_expect "...after writing the unit and daemon-reload, the new unit is started and verified before the legacy is touched" \
+    "daemon-reload;enable --now quantum-agent.service;is-active --quiet quantum-agent.service;disable --now gre-agent.service;daemon-reload;"
+assert_true "...and the host ends with the quantum unit, the legacy gone" "" mig_units_end quantum
+assert_true "...and the new unit was verified active" "" mig_active_ok quantum-agent.service
+
+# b) the new unit FAILS to start on upgrade: the legacy is restored from its
+#    .bak, restarted and verified, and the installer dies — never unit-less.
+mig_setup "$WORK/mig-fail"
+printf 'previous-binary\n' > "$mig_dir/quantum-agent.bak"
+mig_run "mig_active=gre-agent.service" -- \
+    "migrate_legacy_unit"
+assert_rc 1 "legacy upgrade with a new unit that will not start: the installer dies"
+assert_has "...and says the legacy unit was restored" "legacy unit gre-agent.service restored and active"
+mig_expect "...start of the new unit attempted, failed verify, legacy restored and verified" \
+    "daemon-reload;enable --now quantum-agent.service;is-active --quiet quantum-agent.service;stop quantum-agent.service;disable --now quantum-agent.service;daemon-reload;enable --now gre-agent.service;is-active --quiet gre-agent.service;"
+assert_same "...and the previous binary is back in place before the legacy starts" "$mig_dir/quantum-agent" <(printf 'previous-binary\n')
+assert_true "...and the host ends with the legacy unit running, no quantum unit file" "" mig_units_end legacy
+assert_true "...and the legacy unit was verified active after rollback" "" mig_active_ok gre-agent.service
+
+# c) daemon-reload fails right after the new unit is written: migration aborts
+#    with the legacy untouched.
+mig_setup "$WORK/mig-reload"
+mig_run "FAIL_RELOAD=1" -- \
+    "migrate_legacy_unit"
+assert_rc 1 "a daemon-reload failure aborts the migration"
+assert_has "...and says so" "migration failed after removal"
+mig_expect "...systemd never saw the new unit as ready: the write attempt reloads (failed), the rollback reload is retried once, then the legacy is started and verified" \
+    "daemon-reload;enable --now quantum-agent.service;is-active --quiet quantum-agent.service;disable --now gre-agent.service;daemon-reload;stop quantum-agent.service;disable --now quantum-agent.service;daemon-reload;daemon-reload;enable --now gre-agent.service;is-active --quiet gre-agent.service;"
+assert_true "...and the legacy unit file is still there, the new one gone" "" mig_units_end legacy
+assert_true "...and the legacy is still the active service" "" mig_active_ok gre-agent.service
+
+# d) fresh install on a legacy host through start_service: with the new unit
+#    active the legacy is gone; when the new unit will not start the binary
+#    AND the legacy unit are rolled back.
+mig_setup "$WORK/mig-fresh-ok"
+mig_run -- "write_unit; migrate_legacy_unit; start_service"
+assert_rc 0 "fresh install on a legacy host: the service starts"
+assert_has "...and reports the service active" "quantum-agent.service active"
+mig_expect "...the migration's enable is the only start; start_service only verifies from here" \
+    "daemon-reload;enable --now quantum-agent.service;is-active --quiet quantum-agent.service;disable --now gre-agent.service;daemon-reload;is-active --quiet quantum-agent.service;enable --now quantum-agent.service;is-active --quiet quantum-agent.service;"
+assert_true "...and the host ends with the quantum unit, the legacy gone" "" mig_units_end quantum
+assert_true "...and the new unit was verified active after migration" "" mig_active_ok quantum-agent.service
+
+mig_setup "$WORK/mig-fresh-fail"
+printf 'previous-binary\n' > "$mig_dir/quantum-agent.bak"
+mig_run "mig_active=gre-agent.service" -- \
+    "write_unit; migrate_legacy_unit; start_service"
+assert_rc 1 "fresh install where the new unit will not start: the installer dies"
+assert_has "...and says the service failed to start" "quantum-agent.service would not start; restored"
+assert_same "...and the previous binary is restored" "$mig_dir/quantum-agent" <(printf 'previous-binary\n')
+mig_expect "...legacy restored and verified before the binary rollback is declared" \
+    "daemon-reload;enable --now quantum-agent.service;is-active --quiet quantum-agent.service;stop quantum-agent.service;disable --now quantum-agent.service;daemon-reload;enable --now gre-agent.service;is-active --quiet gre-agent.service;"
+assert_true "...and the host ends with the legacy unit running, never unit-less" "" mig_units_end legacy
+assert_true "...and the legacy unit was verified active after rollback" "" mig_active_ok gre-agent.service
+assert_has "...and the failure names both units in the journal hint" "journalctl -u gre-agent"
+
+# e) an already-quantum host: no legacy unit, migration is a no-op (the
+#    --upgrade path itself is covered by the release-states suite).
+mig_setup "$WORK/mig-none"
+rm -f "$mig_dir/gre-agent.service"
+mig_run -- "migrate_legacy_unit"
+assert_rc 0 "no legacy unit: migration is a no-op"
+mig_expect "...and no systemctl call is made" ""
+assert_true "...and no unit file appears" "" true
 
 # ===========================================================================
 echo "# the pin itself"

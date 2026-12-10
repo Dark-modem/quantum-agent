@@ -872,7 +872,12 @@ agent_unpin() {
 # ---------------------------------------------------------------------------
 write_unit() {
     local tmp; tmp="$(mktemp -t quantum-agent-unit.XXXXXX)"
-    trap 'rm -f "$tmp"' RETURN
+    # ${tmp:-} — under `set -u` the RETURN trap fires again on every LATER
+    # function return and `local` is already out of scope: plain "$tmp"
+    # aborting the caller then read as a migration failure. Keep the trap
+    # global (small leak per early return, removed on the next run) but
+    # make it survive its own scope dying.
+    trap 'rm -f "${tmp:-}"' RETURN
     cat > "$tmp" <<UNIT
 # managed by install-agent.sh (phase1/hardening) — edits belong in the installer
 [Unit]
@@ -919,22 +924,109 @@ UNIT
 # the enrollment in $AGENT_DIR is untouched). On any failure the legacy
 # unit is restored from its .bak and the new unit removed, and the
 # installer dies loudly with the legacy service restarted best-effort.
+#
+# 2026-12-10 outage (DE-Plus-01, Iran agent): --upgrade had no unit at the
+# end. The new unit was never written on that path (write_unit ran only on
+# a fresh install), the migration removed the legacy unit without ever
+# starting the new one, and the rollback test then looked for the legacy
+# FILE the migration had removed — so the rollback was skipped and both
+# hosts were left unit-less. The invariants below stop that class:
+#   1. the new unit is written HERE (idempotently), whatever the caller;
+#   2. it is enabled, started and VERIFIED active before the legacy unit
+#      is stopped or removed — the unit is Type=simple, Restart=always,
+#      so a started service that dies again is failed, not activating;
+#   3. any failure restores the legacy unit from its .bak snapshot and
+#      verifies IT active before the installer dies;
+#   4. "a legacy unit was or is here" is tested against the .bak snapshot
+#      as well as the live file, because a finished migration removes the
+#      live file (legacy_unit_present).
 # ---------------------------------------------------------------------------
 legacy_unit_present() {
-    [[ -f "$LEGACY_UNIT" ]]
+    [[ -f "$LEGACY_UNIT" || -f "${LEGACY_UNIT}.bak" ]]
+}
+
+# quantum_unit_live — the caller has already ensured the unit file exists.
+quantum_unit_live() {
+    trun 30 systemctl enable --now quantum-agent.service >/dev/null 2>&1 || return 1
+    sleep 2
+    trun 15 systemctl is-active --quiet quantum-agent.service
+}
+
+rollback_legacy_unit() {
+    # To make the rollback REAL, the previous binary must be back in place
+    # BEFORE the legacy unit starts: a restored unit running the new (bad)
+    # binary is just the failure under another name. On --upgrade the
+    # ${BIN}.bak snapshot is the one-generation rollback copy install_binary
+    # made; on a fresh install there may be none (restore is a no-op then).
+    # A refused cp (the daemon holds the file busy) must not errexit
+    # mid-rollback: the running daemon keeps the OLD binary from its inode,
+    # so the start below still recovers the host.
+    if [[ -f "${BIN}.bak" ]]; then
+        if cp -a "${BIN}.bak" "$BIN" 2>/dev/null; then
+            info "rolled back to the previous binary"
+        else
+            warn "rollback copy refused (binary busy) — the running daemon keeps the previous binary from its inode, restarting it instead"
+        fi
+    fi
+    # Stop the new unit FIRST: if it (or a Restart=always respawn) is still
+    # running, removing its unit file under it would race a live service.
+    # Best-effort, but the intent is recorded before anything else happens.
+    systemctl stop quantum-agent.service >/dev/null 2>&1 || true
+    systemctl disable --now quantum-agent.service >/dev/null 2>&1 || true
+    rm -f "$UNIT"
+    if [[ -f "${LEGACY_UNIT}.bak" ]]; then
+        cp -a "${LEGACY_UNIT}.bak" "$LEGACY_UNIT" 2>/dev/null || true
+    fi
+    # systemd must learn the (restored/removed) files before anything tries
+    # to start from them: a swallowed failure here used to leave systemd
+    # running a stale view with no unit file behind it. Retry once, warn
+    # LOUDLY on failure, and still try to start the legacy — systemd often
+    # picks the change up on the start itself — but never pretend success.
+    if ! trun 15 systemctl daemon-reload >/dev/null 2>&1; then
+        warn "daemon-reload failed while rolling back to the legacy unit — retrying once; check: systemctl daemon-reload"
+        trun 15 systemctl daemon-reload >/dev/null 2>&1 \
+            || warn "daemon-reload STILL failing during legacy rollback — systemd's view of the unit files may be stale"
+    fi
+    systemctl enable --now gre-agent.service >/dev/null 2>&1 || true
+    sleep 2
+    if trun 15 systemctl is-active --quiet gre-agent.service; then
+        info "legacy unit gre-agent.service restored and active"
+        return 0
+    fi
+    warn "the legacy unit gre-agent.service did not become active after rollback — recover by hand: systemctl daemon-reload && systemctl enable --now gre-agent.service && journalctl -u gre-agent -n 50"
+    return 1
 }
 
 migrate_legacy_unit() {
     legacy_unit_present || return 0
     info "migrating legacy unit $LEGACY_UNIT -> $UNIT (enrollment and config in $AGENT_DIR are kept)"
-    # Snapshot the legacy unit for rollback BEFORE touching anything.
+    # Snapshot the legacy unit for rollback BEFORE touching anything. A
+    # failed snapshot must not abort the migration under `set -e` while the
+    # legacy is untouched — the `|| true` keeps that discipline, and the
+    # .bak presence is what legacy_unit_present later relies on.
     cp -a "$LEGACY_UNIT" "${LEGACY_UNIT}.bak" 2>/dev/null || true
-    # New unit already written by write_unit; make systemd see both files.
-    trun 15 systemctl daemon-reload || {
-        warn "daemon-reload failed during legacy migration — restoring the legacy unit"
+    # The new unit is written HERE, idempotently: the --upgrade path never
+    # called write_unit, so on those hosts there was no quantum unit file
+    # at all (2026-12-10 outage). write_unit daemon-reloads what it writes
+    # and is a no-op ("already up to date") when the file is current. Its
+    # reload is NOT left unguarded: a failure here used to abort this
+    # function under `set -e` with the just-written quantum file left on
+    # disk. Roll the legacy back AND remove that file, then die — the
+    # legacy is untouched and still the only unit systemd sees.
+    if ! write_unit; then
+        warn "writing the new unit failed during legacy migration (its daemon-reload) — rolling back to the legacy unit"
         rollback_legacy_unit
         die "legacy unit migration failed at daemon-reload; restored $LEGACY_UNIT"
-    }
+    fi
+    if ! quantum_unit_live; then
+        warn "the new quantum-agent.service did not start during legacy migration — rolling back to the legacy unit"
+        rollback_legacy_unit
+        die "legacy unit migration failed: quantum-agent.service would not start; restored $LEGACY_UNIT — journal: journalctl -u gre-agent -n 50 && journalctl -u quantum-agent -n 50"
+    fi
+    # The new unit is verified live; only now may the legacy go. Both
+    # systemctl calls are best-effort (the legacy may already be stopped);
+    # the reload after the removal is checked, and its failure rolls the
+    # migration back rather than leaving systemd with a stale view.
     systemctl disable --now gre-agent.service >/dev/null 2>&1 || true
     rm -f "$LEGACY_UNIT"
     trun 15 systemctl daemon-reload || {
@@ -943,15 +1035,6 @@ migrate_legacy_unit() {
         die "legacy unit migration failed after removal; restored $LEGACY_UNIT"
     }
     info "legacy unit migrated: quantum-agent.service now runs the agent"
-}
-
-rollback_legacy_unit() {
-    rm -f "$UNIT"
-    if [[ -f "${LEGACY_UNIT}.bak" ]]; then
-        cp -a "${LEGACY_UNIT}.bak" "$LEGACY_UNIT" 2>/dev/null || true
-    fi
-    trun 15 systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable --now gre-agent.service >/dev/null 2>&1 || true
 }
 
 # ---------------------------------------------------------------------------
@@ -1040,7 +1123,7 @@ SYSCTL_FILE="/etc/sysctl.d/99-quantum-hardening.conf"
 
 sysctl_step() {
     local tmp; tmp="$(mktemp -t quantum-sysctl.XXXXXX)"
-    trap 'rm -f "$tmp"' RETURN
+    trap 'rm -f "${tmp:-}"' RETURN   # ${tmp:-}: see write_unit
     cat > "$tmp" <<'SYSCTL'
 # managed by quantum-agent hardening — do not edit; revert with hardening.rollback
 # quantum-agent hardening sysctl — safe-hygiene keys; performance tuning
@@ -1171,21 +1254,36 @@ start_service() {
         info "--no-start: not enabling the service (run: systemctl enable --now quantum-agent)"
         return 0
     fi
-    trun 30 systemctl enable --now quantum-agent.service >/dev/null
-    sleep 2
-    if ! trun 15 systemctl is-active --quiet quantum-agent.service; then
-        warn "service not active — rolling the binary (and unit, if just migrated) back"
-        if [[ -f "${BIN}.bak" ]]; then
-            cp -a "${BIN}.bak" "$BIN" || true
-        fi
-        if legacy_unit_present; then
-            rollback_legacy_unit
-        else
-            trun 15 systemctl restart quantum-agent.service || true
-        fi
-        die "quantum-agent.service failed to start; journal: journalctl -u quantum-agent -n 50"
+    # A legacy host was already migrated (and the new unit verified) by
+    # migrate_legacy_unit; enabling again would be a second start for
+    # nothing. A migrated-away legacy (.bak present) that is NOT live means
+    # the migration was rolled back — say so and do not fight it.
+    if legacy_unit_present && ! trun 15 systemctl is-active --quiet quantum-agent.service 2>/dev/null \
+        && trun 15 systemctl is-active --quiet gre-agent.service 2>/dev/null; then
+        warn "the legacy unit gre-agent.service is running (migration rolled back) — leaving it in charge"
+        return 0
     fi
-    info "quantum-agent.service active"
+    if quantum_unit_live; then
+        info "quantum-agent.service active"
+        return 0
+    fi
+    warn "service not active — rolling the changes back"
+    if legacy_unit_present; then
+        # rollback_legacy_unit restores the previous binary (when a .bak
+        # exists) before starting the legacy unit, and verifies it active.
+        rollback_legacy_unit
+        die "quantum-agent.service failed to start; the legacy unit was restored — journal: journalctl -u gre-agent -n 50 && journalctl -u quantum-agent -n 50"
+    fi
+    if [[ -f "${BIN}.bak" ]]; then
+        cp -a "${BIN}.bak" "$BIN" || true
+    fi
+    trun 15 systemctl restart quantum-agent.service || true
+    sleep 2
+    if trun 15 systemctl is-active --quiet quantum-agent.service 2>/dev/null; then
+        info "service recovered on the previous binary"
+        return 0
+    fi
+    die "quantum-agent.service failed to start; journal: journalctl -u quantum-agent -n 50"
 }
 
 verify() {
@@ -1406,13 +1504,31 @@ if [[ $UPGRADE -eq 1 ]]; then
         migrate_legacy_unit
         systemctl restart quantum-agent.service 2>/dev/null || true
         sleep 2
-        if ! systemctl is-active --quiet quantum-agent.service; then
-            if legacy_unit_present; then rollback_legacy_unit; fi
-            warn "service failed to start — rolling back the binary"
-            # A failed cp (binary still held by a live daemon — ETXTBSY)
-            # must not errexit before the recovery restart: if the copy is
-            # refused, the daemon is by definition still running the OLD
-            # (good) binary from its inode, so the restart alone recovers.
+        if ! trun 15 systemctl is-active --quiet quantum-agent.service; then
+            warn "service failed to start — rolling back"
+            # A rolled-back migration already restored the LEGACY unit and
+            # the previous binary (rollback_legacy_unit does the copy
+            # before starting it); restoring the binary again here would
+            # only re-copy the same lines. On the plain quantum path this
+            # copy is the rollback. A failed cp (binary still held by a
+            # live daemon — ETXTBSY) must not errexit before the recovery
+            # restart: if the copy is refused, the daemon is by definition
+            # still running the OLD (good) binary from its inode, so the
+            # restart alone recovers.
+            if legacy_unit_present && ! trun 15 systemctl is-active --quiet quantum-agent.service 2>/dev/null \
+                && trun 15 systemctl is-active --quiet gre-agent.service 2>/dev/null; then
+                # The legacy unit is the live one (migration rolled back).
+                # rollback_legacy_unit already restored the previous
+                # binary and verified the legacy active; restarting gre
+                # here only re-proves it.
+                systemctl restart gre-agent.service 2>/dev/null || true
+                sleep 2
+                if trun 15 systemctl is-active --quiet gre-agent.service 2>/dev/null; then
+                    info "the legacy service is active on the previous binary"
+                    die "upgrade rolled back: the new binary failed to start; the legacy gre-agent.service runs the previous binary (journal: journalctl -u gre-agent -n 50 && journalctl -u quantum-agent -n 50)"
+                fi
+                die "upgrade rolled back, and the legacy service still fails to start — recover by hand: systemctl daemon-reload && systemctl enable --now gre-agent.service && journalctl -u gre-agent -n 50 (and journalctl -u quantum-agent -n 50)"
+            fi
             if [[ -f "${BIN}.bak" ]]; then
                 if cp -a "${BIN}.bak" "$BIN"; then
                     info "rolled back to the previous binary"
@@ -1421,7 +1537,11 @@ if [[ $UPGRADE -eq 1 ]]; then
                 fi
             fi
             systemctl restart quantum-agent.service 2>/dev/null || true
-            die "upgrade rolled back: the service still fails to start after rollback"
+            sleep 2
+            if trun 15 systemctl is-active --quiet quantum-agent.service 2>/dev/null; then
+                info "the service is active on the previous binary"
+            fi
+            die "upgrade rolled back: the service could not be verified active after rollback (journal: journalctl -u quantum-agent -n 50)"
         fi
         info "upgrade complete: service restarted and active"
     fi
