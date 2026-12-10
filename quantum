@@ -34,6 +34,7 @@ usage() {
     printf '%s\n' 'Usage: quantum [command]' \
         '  menu              Open the installer menu (default; requires a terminal)' \
         '  status            Show panel service, version, URLs and certificate' \
+        '  logs [lines] [-f] Show the panel service log (default 200 lines, -f follows)' \
         '  update            Install the newest release in place (root)' \
         '  login             Show the admin username, password file and login URL' \
         '  account           Show or change the admin login (aliases: user, passwd)' \
@@ -458,6 +459,30 @@ do_account() {
     esac
 }
 
+# do_logs prints the panel's own journal. Read-only: it starts nothing, stops
+# nothing and writes nothing — the same view systemd gives on the host.
+do_logs() {
+    local n="${1:-200}" follow=0
+    if [[ "$n" == "-f" ]]; then n=200; follow=1; fi
+    if [[ "$n" =~ ^[0-9]+$ ]]; then :; else
+        if [[ "$n" == "-f" ]]; then follow=1; else
+            warn "logs: expected a line count or -f, got '$n'"
+            warn "usage: quantum logs [lines] [-f]"
+            return 2
+        fi
+        n=200
+    fi
+    if [[ $# -ge 2 && "${2:-}" == "-f" ]]; then follow=1; fi
+    have journalctl || { warn "journalctl not found on this host"; return 1; }
+    if [[ $follow -eq 1 ]]; then
+        info "following $PANEL_UNIT (Ctrl-C stops)"
+        journalctl -u "$PANEL_UNIT" -n "$n" -f --no-pager -o short-iso || return $?
+        return 0
+    fi
+    trun 30 journalctl -u "$PANEL_UNIT" -n "$n" --no-pager -o short-iso 2>/dev/null ||
+        warn "journalctl returned nothing for $PANEL_UNIT"
+}
+
 do_update() (
     # Root-only: reinstalls the newest release in place. nginx-only installs
     # have no separate "upgrade" mode any more — the install action keeps
@@ -553,6 +578,8 @@ case "${1:-}" in
         fi
         ;;
     status) [[ -x "$BIN" ]] || not_installed; do_status; exit $? ;;
+    # read-only, so it never refreshes the console or the stored installer
+    logs) do_logs "${@:2}"; exit $? ;;
     account-show) do_account_show; exit $? ;;
     account-username) do_account_username; exit $? ;;
     account-password) do_account_password; exit $? ;;

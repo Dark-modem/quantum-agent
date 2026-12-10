@@ -29,6 +29,9 @@ func Main(args []string) int {
 	case "diag":
 		// Phase-10 support bundle (redacted) for the operator.
 		return cliDiag(args[1:])
+	case "logs":
+		// The agent's own service journal, read-only (see cli_logs.go).
+		return cliAgentLogs(args[1:])
 	case "--version", "-v", "version":
 		// version prints the flat string; version --json prints the full
 		// provenance stamp (phase 14 release integrity).
