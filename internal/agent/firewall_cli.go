@@ -1,6 +1,6 @@
 package agent
 
-// gre-panel firewall … / gre-panel ports …: the terminal face of the
+// quantum-agent firewall … / quantum-agent ports …: the terminal face of the
 // firewall & port engine (Session 1). Design rules:
 //
 //   - plan is DRY-RUN by default and prints the exact commands that
@@ -22,7 +22,7 @@ import (
 	"strings"
 )
 
-// firewallCLI is the main.go hook: `gre-panel firewall …` / `gre-panel ports …`.
+// firewallCLI is the main.go hook: `quantum-agent firewall …` / `quantum-agent ports …`.
 func firewallCLI(top string, args []string) int {
 	if !cliStart() {
 		return 1
@@ -68,10 +68,10 @@ func fwCLIFirewall(args []string) (int, any) {
 		// presence with `firewall --help` (installer-lib.sh
 		// fw_engine_available), so help must succeed.
 		return 0, map[string]any{
-			"usage": "gre-panel firewall [detect | snapshot | plan | apply | teardown] — plan is dry-run; apply needs --yes",
+			"usage": "quantum-agent firewall [detect | snapshot | plan | apply | teardown] — plan is dry-run; apply needs --yes",
 		}
 	}
-	return 2, fwCLIError("usage: gre-panel firewall [detect | snapshot | plan | apply | teardown] — plan is dry-run; apply needs --yes")
+	return 2, fwCLIError("usage: quantum-agent firewall [detect | snapshot | plan | apply | teardown] — plan is dry-run; apply needs --yes")
 }
 
 func fwCLIPorts(args []string) (int, any) {
@@ -85,9 +85,9 @@ func fwCLIPorts(args []string) (int, any) {
 	case "check":
 		return fwCLIPortsCheck(args)
 	case "--help", "-h", "help":
-		return 0, map[string]any{"usage": "gre-panel ports [list | check PORT[/tcp|/udp]]"}
+		return 0, map[string]any{"usage": "quantum-agent ports [list | check PORT[/tcp|/udp]]"}
 	}
-	return 2, fwCLIError("usage: gre-panel ports [list | check PORT[/tcp|/udp]]")
+	return 2, fwCLIError("usage: quantum-agent ports [list | check PORT[/tcp|/udp]]")
 }
 
 func fwCLIError(msg string) map[string]any { return map[string]any{"error": msg} }
@@ -294,7 +294,7 @@ func fwCLIPortsCheck(args []string) (int, any) {
 		spec = strings.TrimSpace(args[0])
 	}
 	if spec == "" {
-		return 2, fwCLIError("usage: gre-panel ports check PORT[/tcp|/udp]")
+		return 2, fwCLIError("usage: quantum-agent ports check PORT[/tcp|/udp]")
 	}
 	port, proto, err := fwCLIParsePortSpec(spec)
 	if err != nil {

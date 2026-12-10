@@ -1,7 +1,7 @@
 package agent
 
 // netdetect.go — hardware/network detection for the Network Optimization
-// subsystem (`gre-panel netopt`). Everything is measured from the live
+// subsystem (`quantum-agent netopt`). Everything is measured from the live
 // system; nothing is assumed. A value the system will not report is recorded
 // as a warning and a zero value, never as a guessed default — the profile
 // selector refuses to be aggressive over unreadable facts.

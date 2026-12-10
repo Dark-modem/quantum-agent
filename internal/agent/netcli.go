@@ -1,19 +1,19 @@
 package agent
 
-// netcli.go — the `gre-panel netopt` command line, agent-aware. Works on a
+// netcli.go — the `quantum-agent netopt` command line, agent-aware. Works on a
 // full controller (panel.json) AND on a lightweight Agent-only endpoint
 // (agent.json), never requiring — and never creating — a fake panel.json.
 // All operations go through the structured layer in netops_api.go whose
 // results have stable JSON shapes for the Agent protocol (Session 3 owns
 // routes/protocol transport; this file is CLI only).
 //
-//	gre-panel netopt detect [--json]
-//	gre-panel netopt plan [--role R] [--profile P] [--justify TEXT] [--json]
-//	gre-panel netopt apply [--profile P] [--role R] [--justify TEXT] [--json]
-//	gre-panel netopt status [--json]
-//	gre-panel netopt rollback [--json]
-//	gre-panel netopt revert [--json]
-//	gre-panel netopt apply-nic              boot hook (owned unit)
+//	quantum-agent netopt detect [--json]
+//	quantum-agent netopt plan [--role R] [--profile P] [--justify TEXT] [--json]
+//	quantum-agent netopt apply [--profile P] [--role R] [--justify TEXT] [--json]
+//	quantum-agent netopt status [--json]
+//	quantum-agent netopt rollback [--json]
+//	quantum-agent netopt revert [--json]
+//	quantum-agent netopt apply-nic              boot hook (owned unit)
 //
 // Privileges: apply/rollback/revert/apply-nic require root; detect/plan/
 // status are read-only and work on an un-enrolled box too (installer
@@ -27,20 +27,16 @@ import (
 	"log"
 	"os"
 	"strings"
-
-	"github.com/Dark-modem/quantum-agent/internal/infra"
 )
 
 // netCliStart initializes the CLI without the full-panel requirement:
-// GRE_PANEL_DIR overrides infra.ConfigDir; the installation role comes from the
+// QUANTUM_PANEL_DIR (legacy GRE_PANEL_DIR) overrides infra.ConfigDir; the installation role comes from the
 // files on disk. Unlike cliStart it NEVER calls loadOrInit in agent mode
 // (loadOrInit would create a default panel.json — the fake file Session 6's
 // QA flagged). Read-only ops work on an uninstalled box; mutating ops are
 // refused later by netRequireWritableInstall.
 func netCliStart() bool {
-	if v := os.Getenv("GRE_PANEL_DIR"); v != "" {
-		infra.ConfigDir = v
-	}
+	applyEnvConfigDir()
 	cliMode = true
 	log.SetOutput(io.Discard)
 	switch netInstallRoleOf() {
@@ -109,7 +105,7 @@ func cliNetOpt(args []string) int {
 }
 
 const cliNetOptUsage = `
-Usage: gre-panel netopt <command> [flags]
+Usage: quantum-agent netopt <command> [flags]
   detect [--json]                measure hardware/network (works agent-only)
   plan [--role R] [--profile P] [--justify TEXT] [--json]
   apply [--profile P] [--role R] [--justify TEXT] [--json]   (root)

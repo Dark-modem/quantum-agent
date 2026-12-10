@@ -401,7 +401,7 @@ SERVER_ARGS=(--server https://panel.example.test/base)
 
 OUTPUT="$(bash "$UNDER" --script-version 2>&1)"; RC=$?
 assert_rc 0 "--script-version exits 0"
-assert_has "…and names itself and its version" "install-agent.sh v1.3.5"
+assert_has "…and names itself and its version" "install-agent.sh v1.3.6"
 OUTPUT="$(bash "$UNDER" --help 2>&1)"; RC=$?
 assert_rc 0 "--help exits 0"
 assert_has "…shows the one-liner" \
@@ -618,7 +618,7 @@ fakebin="$WORK/fake-agent"
 cat > "$fakebin" <<'FAKE'
 #!/usr/bin/env bash
 # fake agent: records the state directory it was given
-printf '%s\n' "${GRE_PANEL_DIR:-<unset>}" > "$FAKE_RECORD"
+printf '%s\n' "${QUANTUM_PANEL_DIR:-${GRE_PANEL_DIR:-<unset>}}" > "$FAKE_RECORD"
 printf 'fixture agent ran\n'
 FAKE
 chmod 700 "$fakebin"
@@ -636,7 +636,7 @@ unpinbin="$WORK/fake-unpin-agent"
 cat > "$unpinbin" <<'FAKE'
 #!/usr/bin/env bash
 # fake agent: records the state directory it was given and what it was asked
-printf 'state=%s args=%s\n' "${GRE_PANEL_DIR:-<unset>}" "$*" >> "$FAKE_RECORD"
+printf 'state=%s args=%s\n' "${QUANTUM_PANEL_DIR:-${GRE_PANEL_DIR:-<unset>}}" "$*" >> "$FAKE_RECORD"
 [[ "${UNPIN_RC:-0}" -eq 0 ]] || exit "$UNPIN_RC"
 printf 'agent: controller TLS pins cleared (fixture)\n'
 FAKE
@@ -660,7 +660,7 @@ PANEL_TLS=public ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_re
     "$unpin_service; agent_unpin"
 assert_rc 0 "--unpin without --server forgets the recorded authority"
 assert_same "…through the installed agent, on the directory the service reads" \
-    "$unpin_record" <(printf 'state=%s args=unpin\nservice is-active --quiet gre-agent.service\n' "$unpin_dir")
+    "$unpin_record" <(printf 'state=%s args=unpin\nservice is-active --quiet quantum-agent.service\nservice is-active --quiet gre-agent.service\n' "$unpin_dir")
 assert_has "…and says that the panel was not checked" "the panel's certificate was not checked here"
 assert_has "…the agent's own message is passed on" "controller TLS pins cleared"
 
@@ -669,7 +669,7 @@ PANEL_TLS=public ca_op "BIN=$unpinbin AGENT_DIR=$unpin_dir FAKE_RECORD=$unpin_re
     "$unpin_service; agent_unpin"
 assert_rc 0 "a running service is restarted after the record is cleared"
 assert_same "…in that order" "$unpin_record" \
-    <(printf 'state=%s args=unpin\nservice is-active --quiet gre-agent.service\nservice restart gre-agent.service\n' "$unpin_dir")
+    <(printf 'state=%s args=unpin\nservice is-active --quiet quantum-agent.service\nservice restart quantum-agent.service\n' "$unpin_dir")
 assert_has "…and the installer says so" "service restarted"
 
 rm -f "$unpin_record"
@@ -695,7 +695,7 @@ assert_rc 0 "a new panel CA given with --ca-file is trusted, then the old author
 assert_true "…the CA is anchored" "" trusted
 assert_has "…the panel is verified" "this host now verifies the panel's certificate"
 assert_same "…then the agent clears the record and the service reconnects" "$unpin_record" \
-    <(printf 'state=%s args=unpin\nservice is-active --quiet gre-agent.service\nservice restart gre-agent.service\n' "$unpin_dir")
+    <(printf 'state=%s args=unpin\nservice is-active --quiet quantum-agent.service\nservice restart quantum-agent.service\n' "$unpin_dir")
 store_reset
 
 rm -f "$unpin_record"

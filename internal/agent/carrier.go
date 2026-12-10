@@ -393,13 +393,13 @@ func runQuantumCarrierCmd(args ...string) ([]byte, error) {
 	if err == nil {
 		cmdArgs := append([]string{script, "carrier"}, args...)
 		cmd := exec.CommandContext(ctx, "bash", cmdArgs...)
-		cmd.Env = append(os.Environ(), "GRE_SKIP_PANEL=1", "TERM=dumb", "GRE_PANEL_DIR="+infra.ConfigDir)
+		cmd.Env = append(os.Environ(), append([]string{"GRE_SKIP_PANEL=1", "TERM=dumb"}, agentConsumerEnv()...)...)
 		return cmd.CombinedOutput()
 	}
 	if infra.FileExists("/usr/local/bin/quantum") {
 		cmdArgs := append([]string{"carrier"}, args...)
 		cmd := exec.CommandContext(ctx, "/usr/local/bin/quantum", cmdArgs...)
-		cmd.Env = append(os.Environ(), "GRE_SKIP_PANEL=1", "TERM=dumb", "GRE_PANEL_DIR="+infra.ConfigDir)
+		cmd.Env = append(os.Environ(), append([]string{"GRE_SKIP_PANEL=1", "TERM=dumb"}, agentConsumerEnv()...)...)
 		return cmd.CombinedOutput()
 	}
 	return nil, fmt.Errorf("quantum script not found")

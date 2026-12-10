@@ -51,7 +51,7 @@ func agentSaveIdentity(id agentIdentity) error {
 }
 
 // agentWSStatus mirrors the last controller connection the run loop saw, so
-// `gre-panel agent status` (a separate process) can report it.
+// `quantum-agent status` (a separate process) can report it.
 type agentWSStatus struct {
 	Connected bool   `json:"connected"`
 	LastError string `json:"last_error,omitempty"`

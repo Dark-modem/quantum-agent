@@ -29,7 +29,7 @@ func runQuantumDial(args ...string) (string, error) {
 	} else {
 		return "", fmt.Errorf("quantum script not found")
 	}
-	cmd.Env = append(os.Environ(), "GRE_SKIP_PANEL=1", "TERM=dumb", "GRE_PANEL_DIR="+infra.ConfigDir)
+	cmd.Env = append(os.Environ(), append([]string{"GRE_SKIP_PANEL=1", "TERM=dumb"}, agentConsumerEnv()...)...)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(stripANSI(string(out))), err
 }

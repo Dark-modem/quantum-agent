@@ -57,7 +57,7 @@ anything is installed: the bundle's sha256, the ed25519 signature of
 `SHA256SUMS` against the release key pinned in the script, and the agent
 binary against the bundle's own checksums. A bad hash or signature stops the
 install. The installer then places `/usr/local/bin/quantum-agent`, enables
-`gre-agent.service` and keeps the enrollment in `/etc/quantum-agent`. It also
+`quantum-agent.service` (hosts installed before the rename still run `gre-agent.service`; the installer migrates them in place) and keeps the enrollment in `/etc/quantum-agent`. It also
 enables IP forwarding, adds a sysctl drop-in, makes the journal persistent and
 adds an allow rule for the SSH port. It never changes the firewall policy
 unless `--enable-firewall` is given.

@@ -66,7 +66,7 @@ var (
 )
 
 func defaultSSHFwdKeyPath() string {
-	if os.Geteuid() != 0 || strings.Contains(infra.ConfigDir, "gre-panel-test-") {
+	if os.Geteuid() != 0 || (strings.Contains(infra.ConfigDir, "gre-panel-test-") || strings.Contains(infra.ConfigDir, "quantum-panel-test-")) {
 		return filepath.Join(infra.ConfigDir, "quantum-fwd")
 	}
 	return "/root/.ssh/quantum-fwd"

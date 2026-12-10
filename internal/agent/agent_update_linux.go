@@ -56,7 +56,9 @@ func init() {
 		if len(os.Args) != 1 {
 			os.Exit(2)
 		}
-		infra.ConfigDir = os.Getenv("GRE_PANEL_DIR")
+		if v := envConfigDir(); v != "" {
+			infra.ConfigDir = v
+		}
 		if err := agentUpdateGuard(); err != nil {
 			log.Printf("[agent update guard] %v", err)
 			os.Exit(1)
@@ -362,7 +364,7 @@ func agentUpdatePrepare(req agentUpdateRequest, ident agentIdentity) error {
 	// agent cgroup. The guard still independently checks its own cgroup.
 	if _, err := agentUpdateSystem(ctx, "systemd-run", "--system", "--collect", "--service-type=exec",
 		"--unit="+m.guardUnit(), "--property=Restart=on-failure", "--property=RestartSec=3s",
-		"--setenv="+agentUpdateRole+"=guard", "--setenv=GRE_PANEL_DIR="+infra.ConfigDir, "--", prev); err != nil {
+		"--setenv="+agentUpdateRole+"=guard", "--setenv=QUANTUM_PANEL_DIR="+infra.ConfigDir, "--setenv=GRE_PANEL_DIR="+infra.ConfigDir, "--", prev); err != nil {
 		// A late worker cannot swap: we still hold the lock until cleanup.
 		return errors.Join(fmt.Errorf("cannot start independent update guard: %w", err), agentUpdateDropPrepared(m, stageMade))
 	}

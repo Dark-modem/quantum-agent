@@ -126,7 +126,7 @@ SCRIPT_NAME="install-panel.sh"
 # The installer's OWN version — independent of the panel release it installs
 # (human order 2026-11-30: the script evolves on its own line). Bump on every
 # installer change; `--script-version` prints it.
-SCRIPT_VERSION="v1.7.11"
+SCRIPT_VERSION="v1.7.12"
 REPO="Dark-modem/quantum-panel"
 BIN="/usr/local/bin/quantum-panel"
 # the management console the panel installs next to the binary (override only
@@ -949,6 +949,7 @@ Wants=network-online.target
 Type=simple
 User=${PANEL_USER}
 Group=${PANEL_USER}
+Environment=QUANTUM_PANEL_DIR=${PANEL_DIR}
 Environment=GRE_PANEL_DIR=${PANEL_DIR}
 ExecStart=${BIN}
 Restart=on-failure
@@ -1065,7 +1066,7 @@ ip_tls_step() {
         fi
     fi
     set +e
-    GRE_PANEL_DIR="$PANEL_DIR" trun 30 "$BIN" tls ip "$PANEL_IP" >/dev/null 2>&1
+    QUANTUM_PANEL_DIR="$PANEL_DIR" GRE_PANEL_DIR="$PANEL_DIR" trun 30 "$BIN" tls ip "$PANEL_IP" >/dev/null 2>&1
     rc=$?
     set -e
     [[ $rc -eq 0 ]] || die "the panel could not issue its IP certificate for ${PANEL_IP} (exit $rc)"
@@ -1099,13 +1100,13 @@ credential_step() {
     fi
     # The panel prints the password on stdout — captured and suppressed.
     set +e
-    local out; out="$(GRE_PANEL_DIR="$PANEL_DIR" trun 30 "$BIN" password "$PASSWORD" 2>&1)"
+    local out; out="$(QUANTUM_PANEL_DIR="$PANEL_DIR" GRE_PANEL_DIR="$PANEL_DIR" trun 30 "$BIN" password "$PASSWORD" 2>&1)"
     local rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then
         # First run of the binary creates panel.json; retry once now that it exists.
         set +e
-        GRE_PANEL_DIR="$PANEL_DIR" trun 30 "$BIN" password "$PASSWORD" >/dev/null 2>&1
+        QUANTUM_PANEL_DIR="$PANEL_DIR" QUANTUM_PANEL_DIR="$PANEL_DIR" GRE_PANEL_DIR="$PANEL_DIR" trun 30 "$BIN" password "$PASSWORD" >/dev/null 2>&1
         rc=$?
         set -e
         [[ $rc -eq 0 ]] || die "could not set the admin credential (exit $rc)"
@@ -2318,9 +2319,10 @@ panel_uninstall() {
     fi
     if command -v systemctl >/dev/null 2>&1; then
         systemctl disable --now quantum-panel.service 2>/dev/null || true
+        systemctl disable --now gre-panel.service 2>/dev/null || true
         systemctl disable --now quantum-tuner.service 2>/dev/null || true
     fi
-    for f in "$UNIT" "$BIN" "${BIN}.bak" "${BIN}.new"; do
+    for f in "$UNIT" /etc/systemd/system/gre-panel.service "$BIN" "${BIN}.bak" "${BIN}.new"; do
         [[ -f "$f" ]] && { rm -f "$f" && vlog "removed $f"; }
     done
     # the firewall rules Quantum created: the panel unit-tagged nft set
@@ -2548,6 +2550,19 @@ run_install() {
     fi
     if [[ $UNIT_CHANGED -eq 1 || $DROPIN_CHANGED -eq 1 || $BIND_CHANGED -eq 1 ]]; then
         RESTART_PANEL=1
+    fi
+    # Pre-rename hosts ran gre-panel.service with config in /etc/gre-panel.
+    # The panel binary now defaults to /etc/quantum-panel but reads the
+    # legacy dir in place when only it exists (no silent move of live
+    # state). This step only retires the legacy UNIT once the new unit is
+    # written: stop/disable/remove gre-panel.service so exactly one panel
+    # daemon runs. Enrollment-equivalent state (panel.json, TLS, peers)
+    # stays where the binary resolved it — never deleted here.
+    if [[ -f /etc/systemd/system/gre-panel.service ]]; then
+        info "retiring legacy gre-panel.service (quantum-panel.service is written; config dir is kept as resolved)"
+        systemctl disable --now gre-panel.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/gre-panel.service
+        trun 15 systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     step "service";                  start_service
     step "verify";                   verify --quiet

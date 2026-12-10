@@ -519,7 +519,7 @@ func TestAgentCommandPowerAndRegister(t *testing.T) {
 		t.Fatalf("instance mismatch: %+v", res)
 	}
 
-	// No matrix lifecycle exec ever touches the gre-agent unit.
+	// No matrix lifecycle exec ever touches the agent unit.
 	if rec.mentions(agentServiceUnit) {
 		t.Fatalf("matrix lifecycle touched the agent unit:\n%s", strings.Join(rec.all(), "\n"))
 	}
@@ -529,12 +529,12 @@ func TestAgentCommandPowerAndRegister(t *testing.T) {
 // subcommand writes and proves the agent's lifecycle is independent from the
 // Matrix units: no dependency directives on other units, no destructive
 // systemctl call against quantum-matrix* from shutdown or uninstall, and no
-// matrix exec touching gre-agent.
+// matrix exec touching the agent unit.
 func TestAgentLifecycleIndependence(t *testing.T) {
 	agentLab(t)
 
 	// 1. The unit body itself.
-	unit := agentUnitContent("/usr/local/bin/gre-panel")
+	unit := agentUnitContent("/usr/local/bin/quantum-agent")
 	if strings.Contains(unit, "quantum-matrix") {
 		t.Fatalf("unit body references a Matrix unit:\n%s", unit)
 	}
@@ -605,13 +605,13 @@ func TestAgentLifecycleIndependence(t *testing.T) {
 			}
 		}
 	}
-	if len(sysCalls) != 2 || strings.Join(sysCalls[0], " ") != "disable --now gre-agent" || strings.Join(sysCalls[1], " ") != "daemon-reload" {
+	if len(sysCalls) != 3 || strings.Join(sysCalls[0], " ") != "disable --now quantum-agent" || strings.Join(sysCalls[1], " ") != "disable --now gre-agent" || strings.Join(sysCalls[2], " ") != "daemon-reload" {
 		t.Fatalf("unexpected systemctl traffic during uninstall: %v", sysCalls)
 	}
 
 	// 3. Agent shutdown: a full connect→graceful-shutdown cycle must issue
 	// zero destructive systemctl calls against quantum-matrix* (and none
-	// against gre-agent either).
+	// against the agent unit either).
 	ident := agentIdentity{ID: "agt_lc", Key: "k", Server: "http://127.0.0.1:1"}
 	if err := agentSaveIdentity(ident); err != nil {
 		t.Fatal(err)
@@ -965,26 +965,50 @@ func TestAgentWSURLBasePathNotDoubled(t *testing.T) {
 // runtime's `agent install` unit and Session 6's install-agent.sh heredoc:
 // the two must stay byte-identical for the same binary path.
 func TestAgentInstallUnitMatchesInstaller(t *testing.T) {
-	script, err := os.ReadFile(filepath.Join("..", "install-agent.sh"))
+	script, err := os.ReadFile(filepath.Join("..", "..", "install-agent.sh"))
 	if err != nil {
 		t.Skip("install-agent.sh not found (shallow checkout)")
 	}
-	start := strings.Index(string(script), "write_atomic \"$UNIT_DIR/$UNIT\" <<EOF")
+	start := strings.Index(string(script), "cat > \"$tmp\" <<UNIT")
 	if start < 0 {
 		t.Fatal("write_unit heredoc not found in install-agent.sh")
 	}
 	rest := string(script)[start:]
-	begin := strings.Index(rest, "EOF\n") + 4
-	end := strings.Index(rest[begin:], "\nEOF")
+	begin := strings.Index(rest, "\n") + 1
+	end := strings.Index(rest[begin:], "\nUNIT\n")
 	if end < 0 {
 		t.Fatal("heredoc terminator not found")
 	}
 	// The heredoc carries bash's $BIN variable; expand it exactly as the
-	// installer does (BIN="/usr/local/bin/gre-panel") before comparing.
-	heredoc := strings.ReplaceAll(rest[begin:begin+end], "$BIN", "/usr/local/bin/gre-panel")
-	want := agentUnitContent("/usr/local/bin/gre-panel")
-	if heredoc != strings.TrimSuffix(want, "\n") {
-		t.Fatalf("installer unit drifted from agentUnitContent:\n--- installer ---\n%s\n--- runtime ---\n%s", heredoc, want)
+	// installer does (BIN="/usr/local/bin/quantum-agent") before comparing.
+	// The installer unit is the HARDENED superset (Environment=, sandbox
+	// directives) while agentUnitContent is the minimal runtime unit, so
+	// byte identity no longer holds; pin the shared contract instead:
+	// same ExecStart shape, restart policy and install target, and the
+	// canonical config-dir env (QUANTUM_PANEL_DIR, legacy GRE_PANEL_DIR
+	// fallback) in the installer unit.
+	heredoc := strings.ReplaceAll(rest[begin:begin+end], "${BIN}", "/usr/local/bin/quantum-agent")
+	heredoc = strings.ReplaceAll(heredoc, "$BIN", "/usr/local/bin/quantum-agent")
+	heredoc = strings.ReplaceAll(heredoc, "${AGENT_DIR}", "/etc/quantum-agent")
+	for _, want := range []string{
+		"ExecStart=/usr/local/bin/quantum-agent run",
+		"Restart=always",
+		"WantedBy=multi-user.target",
+		"Environment=QUANTUM_PANEL_DIR=/etc/quantum-agent",
+		"Environment=GRE_PANEL_DIR=/etc/quantum-agent",
+	} {
+		if !strings.Contains(heredoc, want) {
+			t.Fatalf("installer unit missing %q:\n%s", want, heredoc)
+		}
+	}
+	want := agentUnitContent("/usr/local/bin/quantum-agent")
+	for _, frag := range []string{"ExecStart=/usr/local/bin/quantum-agent run", "Restart=always", "WantedBy=multi-user.target"} {
+		if !strings.Contains(want, frag) {
+			t.Fatalf("runtime unit missing %q:\n%s", frag, want)
+		}
+	}
+	if strings.Contains(heredoc, "gre-agent") {
+		t.Fatalf("installer unit still names the legacy gre-agent unit:\n%s", heredoc)
 	}
 	// The uninstaller must never target Matrix units or the agent's own
 	// binary from a Matrix context: assert no destructive Matrix reference.

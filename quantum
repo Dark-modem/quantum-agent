@@ -22,7 +22,8 @@ NGINX_SITE="${QUANTUM_NGINX_SITE:-/etc/nginx/sites-available/quantum-panel.conf}
 PANEL_DIR="${QUANTUM_PANEL_DIR:-/etc/quantum-panel}"
 BIN="${QUANTUM_PANEL_BIN:-/usr/local/bin/quantum-panel}"
 PANEL_UNIT="quantum-panel.service"
-AGENT_UNIT="gre-agent.service"   # legacy unit name kept by the agent installer
+AGENT_UNIT="quantum-agent.service"
+LEGACY_AGENT_UNIT="gre-agent.service"   # pre-rename unit, probed as fallback
 STORED_INSTALLER="${PANEL_DIR}/install-panel.sh"
 LOGIN_URL_FILE="${PANEL_DIR}/initial-login-url"
 
@@ -264,7 +265,7 @@ panel_domain() { # the FQDN in OUR nginx vhost (nginx-only installs)
 
 panel_base() {
     if have python3 && [[ -f "${PANEL_DIR}/panel.json" ]]; then
-        GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get("base_path","") or "")' 2>/dev/null || true
+        QUANTUM_PANEL_DIR="$PANEL_DIR" GRE_PANEL_DIR="$PANEL_DIR" trun 10 python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["GRE_PANEL_DIR"],"panel.json"))).get("base_path","") or "")' 2>/dev/null || true
     fi
 }
 
@@ -409,7 +410,7 @@ do_account_username() {
         info "username is already configured — nothing changed"
         return 0
     fi
-    GRE_PANEL_DIR="$PANEL_DIR" trun 60 "$BIN" set-username "$MENU_REPLY" </dev/null >/dev/null 2>&1 || rc=$?
+    QUANTUM_PANEL_DIR="$PANEL_DIR" GRE_PANEL_DIR="$PANEL_DIR" trun 60 "$BIN" set-username "$MENU_REPLY" </dev/null >/dev/null 2>&1 || rc=$?
     account_finish_change username "$rc"
 }
 
@@ -440,7 +441,7 @@ do_account_password() (
     # builtin printf keeps the password out of process argv and writes only
     # to the backend pipe. Never display backend errors or diagnostics here.
     builtin printf '%s\n' "$first_password" 2>/dev/null |
-        GRE_PANEL_DIR="$PANEL_DIR" trun 60 "$BIN" password --stdin >/dev/null 2>&1 || rc=$?
+        QUANTUM_PANEL_DIR="$PANEL_DIR" GRE_PANEL_DIR="$PANEL_DIR" trun 60 "$BIN" password --stdin >/dev/null 2>&1 || rc=$?
     unset first_password SECRET_REPLY
     account_finish_change password "$rc"
 )
@@ -478,8 +479,12 @@ do_logs() {
     # An agent host runs no panel: read the agent's journal there instead of
     # printing nothing for a unit that does not exist.
     local unit="$PANEL_UNIT"
-    if ! systemctl cat "$PANEL_UNIT" >/dev/null 2>&1 && systemctl cat "$AGENT_UNIT" >/dev/null 2>&1; then
-        unit="$AGENT_UNIT"
+    if ! systemctl cat "$PANEL_UNIT" >/dev/null 2>&1; then
+        if systemctl cat "$AGENT_UNIT" >/dev/null 2>&1; then
+            unit="$AGENT_UNIT"
+        elif systemctl cat "$LEGACY_AGENT_UNIT" >/dev/null 2>&1; then
+            unit="$LEGACY_AGENT_UNIT"
+        fi
     fi
     if [[ $follow -eq 1 ]]; then
         info "following $unit (Ctrl-C stops)"
