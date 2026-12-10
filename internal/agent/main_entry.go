@@ -11,6 +11,12 @@ func Main(args []string) int {
 	if len(args) == 0 {
 		return agentRun()
 	}
+	// Legacy hidden alias: pre-rename operators ran `gre-panel agent ...`
+	// (two words). The canonical form is the bare subcommand (`quantum-agent
+	// enroll ...`); accepting the old first word keeps those scripts working.
+	if args[0] == "agent" && len(args) > 1 {
+		return agentCmd(args[1:])
+	}
 	switch args[0] {
 	case "doctor":
 		return cliDoctor(args[1:])

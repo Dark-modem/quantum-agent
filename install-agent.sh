@@ -130,7 +130,7 @@ export DEBIAN_FRONTEND=noninteractive
 SCRIPT_NAME="install-agent.sh"
 # The installer's OWN version — independent of the agent release it installs
 # (same contract as install-panel.sh; `--script-version` prints it).
-SCRIPT_VERSION="v1.3.5"
+SCRIPT_VERSION="v1.3.6"
 REPO="Dark-modem/quantum-agent"
 PANEL_REPO="Dark-modem/quantum-panel"   # the release line that ships the signed bundle
 SELF_URL="https://raw.githubusercontent.com/${REPO}/main/install-agent.sh"
@@ -139,9 +139,12 @@ SIGNING_KEY='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAX0xZa291c69bx899sfLbQiLHtNoeznuMoDRsKkX/8x0=
 -----END PUBLIC KEY-----'
 BIN="/usr/local/bin/quantum-agent"
-UNIT="/etc/systemd/system/gre-agent.service"   # legacy unit name kept: the
-                                               # binary's install/uninstall
-                                               # commands reference it
+UNIT="/etc/systemd/system/quantum-agent.service"
+LEGACY_UNIT="/etc/systemd/system/gre-agent.service"   # pre-rename unit: migrated
+                                               # in place on upgrade (see
+                                               # migrate_legacy_unit), kept
+                                               # readable by the binary's
+                                               # resolver until then
 AGENT_DIR="/etc/quantum-agent"
 STATE_DIR="${AGENT_DIR}/desired"
 LOG_TAG="quantum-install-agent"
@@ -807,10 +810,10 @@ enroll() {
     display_name="${NAME:-$(hostname 2>/dev/null || printf agent)}"
     [[ -n "$ROLE" ]] && display_name="${display_name} (${ROLE})"
     set +e
-    # GRE_PANEL_DIR is pinned to the directory the unit reads (the agent
+    # QUANTUM_PANEL_DIR (legacy GRE_PANEL_DIR too) is pinned to the directory the unit reads (the agent
     # honours it from the environment): inherited from an operator's shell,
     # it made enroll write agent.json where the service never looks.
-    out="$(GRE_PANEL_DIR="$AGENT_DIR" trun 90 "$BIN" enroll --server "$SERVER" --token "$TOKEN" --name "$display_name" 2>&1)"
+    out="$(QUANTUM_PANEL_DIR="$AGENT_DIR" GRE_PANEL_DIR="$AGENT_DIR" trun 90 "$BIN" enroll --server "$SERVER" --token "$TOKEN" --name "$display_name" 2>&1)"
     rc=$?
     set -e
     if [[ $rc -ne 0 ]]; then
@@ -852,9 +855,12 @@ agent_unpin() {
     else
         info "no --server given: the panel's certificate was not checked here — the agent records whatever this host's trust store verifies next"
     fi
-    # GRE_PANEL_DIR is pinned like enroll: the record the service reads.
-    GRE_PANEL_DIR="$AGENT_DIR" "$BIN" unpin
-    if systemctl is-active --quiet gre-agent.service 2>/dev/null; then
+    # The config-dir env is pinned like enroll: the record the service reads.
+    QUANTUM_PANEL_DIR="$AGENT_DIR" GRE_PANEL_DIR="$AGENT_DIR" "$BIN" unpin
+    if systemctl is-active --quiet quantum-agent.service 2>/dev/null; then
+        systemctl restart quantum-agent.service \
+            && info "service restarted — it reconnects and records the certificate authority again"
+    elif systemctl is-active --quiet gre-agent.service 2>/dev/null; then
         systemctl restart gre-agent.service \
             && info "service restarted — it reconnects and records the certificate authority again"
     fi
@@ -865,7 +871,7 @@ agent_unpin() {
 # Step 3: hardened systemd unit
 # ---------------------------------------------------------------------------
 write_unit() {
-    local tmp; tmp="$(mktemp -t gre-agent-unit.XXXXXX)"
+    local tmp; tmp="$(mktemp -t quantum-agent-unit.XXXXXX)"
     trap 'rm -f "$tmp"' RETURN
     cat > "$tmp" <<UNIT
 # managed by install-agent.sh (phase1/hardening) — edits belong in the installer
@@ -876,6 +882,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=QUANTUM_PANEL_DIR=${AGENT_DIR}
 Environment=GRE_PANEL_DIR=${AGENT_DIR}
 ExecStart=${BIN} run
 Restart=always
@@ -902,6 +909,49 @@ UNIT
         trun 15 systemctl daemon-reload
         info "wrote hardened unit $UNIT"
     fi
+}
+
+# ---------------------------------------------------------------------------
+# Legacy unit migration (owner order 2026-12-11): gre-agent.service ->
+# quantum-agent.service. The new unit is written and daemon-reloaded
+# FIRST; only then is the legacy unit stopped/disabled/removed, so there
+# is never a moment with no unit (the new binary is already in place and
+# the enrollment in $AGENT_DIR is untouched). On any failure the legacy
+# unit is restored from its .bak and the new unit removed, and the
+# installer dies loudly with the legacy service restarted best-effort.
+# ---------------------------------------------------------------------------
+legacy_unit_present() {
+    [[ -f "$LEGACY_UNIT" ]]
+}
+
+migrate_legacy_unit() {
+    legacy_unit_present || return 0
+    info "migrating legacy unit $LEGACY_UNIT -> $UNIT (enrollment and config in $AGENT_DIR are kept)"
+    # Snapshot the legacy unit for rollback BEFORE touching anything.
+    cp -a "$LEGACY_UNIT" "${LEGACY_UNIT}.bak" 2>/dev/null || true
+    # New unit already written by write_unit; make systemd see both files.
+    trun 15 systemctl daemon-reload || {
+        warn "daemon-reload failed during legacy migration — restoring the legacy unit"
+        rollback_legacy_unit
+        die "legacy unit migration failed at daemon-reload; restored $LEGACY_UNIT"
+    }
+    systemctl disable --now gre-agent.service >/dev/null 2>&1 || true
+    rm -f "$LEGACY_UNIT"
+    trun 15 systemctl daemon-reload || {
+        warn "daemon-reload failed after removing the legacy unit — rolling back"
+        rollback_legacy_unit
+        die "legacy unit migration failed after removal; restored $LEGACY_UNIT"
+    }
+    info "legacy unit migrated: quantum-agent.service now runs the agent"
+}
+
+rollback_legacy_unit() {
+    rm -f "$UNIT"
+    if [[ -f "${LEGACY_UNIT}.bak" ]]; then
+        cp -a "${LEGACY_UNIT}.bak" "$LEGACY_UNIT" 2>/dev/null || true
+    fi
+    trun 15 systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now gre-agent.service >/dev/null 2>&1 || true
 }
 
 # ---------------------------------------------------------------------------
@@ -1118,24 +1168,32 @@ JSON
 # ---------------------------------------------------------------------------
 start_service() {
     if [[ $NO_START -eq 1 ]]; then
-        info "--no-start: not enabling the service (run: systemctl enable --now gre-agent)"
+        info "--no-start: not enabling the service (run: systemctl enable --now quantum-agent)"
         return 0
     fi
-    trun 30 systemctl enable --now gre-agent.service >/dev/null
+    trun 30 systemctl enable --now quantum-agent.service >/dev/null
     sleep 2
-    if ! trun 15 systemctl is-active --quiet gre-agent.service; then
-        warn "service not active — rolling the binary back if we replaced it"
+    if ! trun 15 systemctl is-active --quiet quantum-agent.service; then
+        warn "service not active — rolling the binary (and unit, if just migrated) back"
         if [[ -f "${BIN}.bak" ]]; then
-            cp -a "${BIN}.bak" "$BIN" && trun 15 systemctl restart gre-agent.service || true
+            cp -a "${BIN}.bak" "$BIN" || true
         fi
-        die "gre-agent.service failed to start; journal: journalctl -u gre-agent -n 50"
+        if legacy_unit_present; then
+            rollback_legacy_unit
+        else
+            trun 15 systemctl restart quantum-agent.service || true
+        fi
+        die "quantum-agent.service failed to start; journal: journalctl -u quantum-agent -n 50"
     fi
-    info "gre-agent.service active"
+    info "quantum-agent.service active"
 }
 
 verify() {
     local ok=1
-    trun 15 systemctl is-active --quiet gre-agent.service || { warn "service inactive"; ok=0; }
+    if ! trun 15 systemctl is-active --quiet quantum-agent.service 2>/dev/null \
+        && ! trun 15 systemctl is-active --quiet gre-agent.service 2>/dev/null; then
+        warn "service inactive (neither quantum-agent.service nor legacy gre-agent.service)"; ok=0
+    fi
     if [[ -s "${AGENT_DIR}/agent.json" ]]; then
         info "enrollment file present"
     else
@@ -1164,7 +1222,7 @@ verify() {
 check_install() {
     [[ -x "$BIN" ]] || die "not installed: $BIN"
     "$BIN" version 2>/dev/null || true
-    trun 15 systemctl is-active gre-agent.service 2>/dev/null || true
+    trun 15 systemctl is-active quantum-agent.service 2>/dev/null || trun 15 systemctl is-active gre-agent.service 2>/dev/null || true
     [[ -f "$UNIT" ]] && grep -q "NoNewPrivileges=yes" "$UNIT" && info "hardened unit present" || warn "unit missing or not hardened"
     verify || true
     exit 0
@@ -1253,9 +1311,9 @@ agent_doctor_step() {
     # from its inode (found by the AGENT-19 systemd installer e2e).
     set +e
     local out rc
-    # GRE_PANEL_DIR pinned like enroll: the doctor reports on the directory
+    # The config-dir env pinned like enroll: the doctor reports on the directory
     # the service reads, whatever the shell carried.
-    out="$(GRE_PANEL_DIR="$AGENT_DIR" "$BIN" doctor check 2>&1 | tail -3)"
+    out="$(QUANTUM_PANEL_DIR="$AGENT_DIR" GRE_PANEL_DIR="$AGENT_DIR" "$BIN" doctor check 2>&1 | tail -3)"
     rc=$?
     set -e
     if [[ $rc -eq 0 ]]; then
@@ -1271,9 +1329,10 @@ agent_uninstall() {
     need_root
     info "uninstalling quantum-agent (purge=$PURGE)"
     if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now quantum-agent.service 2>/dev/null || true
         systemctl disable --now gre-agent.service 2>/dev/null || true
     fi
-    rm -f "$UNIT" "${UNIT}.bak" 2>/dev/null && info "removed $UNIT"
+    rm -f "$UNIT" "${UNIT}.bak" "$LEGACY_UNIT" "${LEGACY_UNIT}.bak" 2>/dev/null && info "removed $UNIT (and any legacy gre-agent unit)"
     # Quantum-owned sysctl drop-ins (99- hardening + 30- forward, both
     # written by this installer). Third-party sysctl files stay untouched.
     for f in /etc/sysctl.d/99-quantum-hardening.conf /etc/sysctl.d/30-quantum-forward.conf; do
@@ -1344,9 +1403,11 @@ if [[ $UPGRADE -eq 1 ]]; then
     prereq_step
     agent_doctor_step
     if command -v systemctl >/dev/null 2>&1; then
-        systemctl restart gre-agent.service 2>/dev/null || true
+        migrate_legacy_unit
+        systemctl restart quantum-agent.service 2>/dev/null || true
         sleep 2
-        if ! systemctl is-active --quiet gre-agent.service; then
+        if ! systemctl is-active --quiet quantum-agent.service; then
+            if legacy_unit_present; then rollback_legacy_unit; fi
             warn "service failed to start — rolling back the binary"
             # A failed cp (binary still held by a live daemon — ETXTBSY)
             # must not errexit before the recovery restart: if the copy is
@@ -1359,7 +1420,7 @@ if [[ $UPGRADE -eq 1 ]]; then
                     warn "rollback copy refused (binary held by the old daemon) — restarting the old binary instead"
                 fi
             fi
-            systemctl restart gre-agent.service 2>/dev/null || true
+            systemctl restart quantum-agent.service 2>/dev/null || true
             die "upgrade rolled back: the service still fails to start after rollback"
         fi
         info "upgrade complete: service restarted and active"
@@ -1375,6 +1436,7 @@ prereq_step
 mkdir -p "$AGENT_DIR"
 enroll
 write_unit
+migrate_legacy_unit
 trun 15 systemctl daemon-reload
 start_service
 firewall_step

@@ -5,7 +5,7 @@ package agent
 // frps only speaks WebSocket in cleartext on its mux port), so without this
 // front the "wss" transport never connects (B-01).
 //
-//	gre-panel tls-proxy -listen 0.0.0.0:7002 -target 127.0.0.1:7000 [-sni host]
+//	quantum-agent tls-proxy -listen 0.0.0.0:7002 -target 127.0.0.1:7000 [-sni host]
 
 import (
 	"crypto/tls"
@@ -28,7 +28,7 @@ func tlsProxyCmd(args []string) int {
 		return 2
 	}
 	if *listen == "" || *target == "" {
-		fmt.Fprintln(os.Stderr, "usage: gre-panel tls-proxy -listen ADDR -target ADDR [-sni NAME]")
+		fmt.Fprintln(os.Stderr, "usage: quantum-agent tls-proxy -listen ADDR -target ADDR [-sni NAME]")
 		return 2
 	}
 	cert, err := generateSelfSignedCert(*sni)

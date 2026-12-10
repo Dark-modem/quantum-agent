@@ -22,9 +22,7 @@ var cliMode bool
 // version it does not refuse when panel.json is missing (agent-only
 // endpoints are legitimate) and never creates configuration.
 func cliStart() bool {
-	if v := os.Getenv("GRE_PANEL_DIR"); v != "" {
-		infra.ConfigDir = v
-	}
+	applyEnvConfigDir()
 	cliMode = true
 	log.SetOutput(io.Discard)
 	loadOrInit()

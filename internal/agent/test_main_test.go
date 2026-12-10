@@ -14,13 +14,13 @@ import (
 )
 
 // TestMain points infra.ConfigDir, frpDir and backhaulDir at throwaway directories
-// for the whole run so no test can read or write the real /etc/gre-panel
+// for the whole run so no test can read or write the real /etc/quantum-panel (and its legacy /etc/gre-panel)
 // (error journal, audit log, peers, sessions, ...), /etc/frp or /etc/backhaul,
 // and stubs runSystemctl.
 // withTempConfig points infra.ConfigDir at a fresh temp dir for one test, so files
 // the test writes never reach another test or the host.
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "gre-panel-test-*")
+	dir, err := os.MkdirTemp("", "quantum-panel-test-*")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cannot create test infra.ConfigDir:", err)
 		os.Exit(1)
@@ -67,7 +67,7 @@ func withTmpConfig(t *testing.T) string {
 }
 
 // TestMain points infra.ConfigDir, frpDir and backhaulDir at throwaway directories
-// for the whole run so no test can read or write the real /etc/gre-panel
+// for the whole run so no test can read or write the real /etc/quantum-panel (and its legacy /etc/gre-panel)
 // (error journal, audit log, peers, sessions, ...), /etc/frp or /etc/backhaul,
 // and stubs runSystemctl.
 // withTempConfig points infra.ConfigDir at a fresh temp dir for one test, so files

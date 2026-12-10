@@ -184,7 +184,7 @@ func (l *updateTestLab) run(_ context.Context, name string, args ...string) ([]b
 		l.launches++
 		m := l.marker("prepared")
 		if !slices.Equal(args, []string{"--system", "--collect", "--service-type=exec", "--unit=" + m.guardUnit(), "--property=Restart=on-failure", "--property=RestartSec=3s",
-			"--setenv=" + agentUpdateRole + "=guard", "--setenv=GRE_PANEL_DIR=" + infra.ConfigDir, "--", filepath.Join(m.stage(), "previous")}) {
+			"--setenv=" + agentUpdateRole + "=guard", "--setenv=QUANTUM_PANEL_DIR=" + infra.ConfigDir, "--setenv=GRE_PANEL_DIR=" + infra.ConfigDir, "--", filepath.Join(m.stage(), "previous")}) {
 			l.t.Fatalf("unsafe or wrong recovery handoff: %q", args)
 		}
 		l.requireVersion(l.exe, updateTestOld)

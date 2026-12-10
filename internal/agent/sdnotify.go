@@ -1,6 +1,6 @@
 package agent
 
-// systemd watchdog heartbeat (C2.6). The gre-panel unit sets
+// systemd watchdog heartbeat (C2.6). The quantum-panel unit sets
 // WatchdogSec=30 + NotifyAccess=main; this loop sends WATCHDOG=1 every 10 s
 // so a hung (not crashed) panel is restarted automatically, and READY=1 once
 // at start. No new dependencies: the datagram goes straight to $NOTIFY_SOCKET.

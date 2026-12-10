@@ -169,7 +169,7 @@ func TestFirewallAgentErrorMapping(t *testing.T) {
 }
 
 // TestFirewallCLIHelpExitZero protects the installer probe:
-// installer-lib.sh fw_engine_available runs `gre-panel firewall --help`
+// installer-lib.sh fw_engine_available runs `quantum-panel firewall --help` (legacy gre-panel still accepted)
 // and expects success.
 func TestFirewallCLIHelpExitZero(t *testing.T) {
 	fwTestLab(t)

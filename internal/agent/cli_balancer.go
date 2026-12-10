@@ -13,13 +13,10 @@ import (
 	"text/tabwriter"
 
 	"github.com/Dark-modem/quantum-agent/internal/balancer"
-	"github.com/Dark-modem/quantum-agent/internal/infra"
 )
 
 func cliBalancer(args []string) int {
-	if v := os.Getenv("GRE_PANEL_DIR"); v != "" {
-		infra.ConfigDir = v // same scoping as the other agent subcommands
-	}
+	applyEnvConfigDir() // same scoping as the other agent subcommands
 	if len(args) == 0 || args[0] != "status" {
 		fmt.Fprintln(os.Stderr, "usage: quantum-agent balancer status")
 		return 2

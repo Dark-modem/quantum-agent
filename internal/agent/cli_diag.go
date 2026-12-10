@@ -153,9 +153,7 @@ func cliDiag(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: quantum-agent diag --out FILE")
 		return 2
 	}
-	if v := os.Getenv("GRE_PANEL_DIR"); v != "" {
-		infra.ConfigDir = v
-	}
+	applyEnvConfigDir()
 	// The balancer view comes from the persisted snapshot (the running
 	// agent wrote it); a cold agent produces what it can. The snapshot
 	// also carries the tunnel summaries and the route_localnet state.

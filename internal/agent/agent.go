@@ -1,6 +1,6 @@
 package agent
 
-// gre-panel agent — the headless endpoint agent runtime. One outbound
+// quantum-agent — the headless endpoint agent runtime. One outbound
 // WebSocket to the central controller (the panel), local Matrix management
 // over the existing matrix.go primitives, light health probes and traffic
 // counters. No HTTP listeners, no dashboard, no shell surface: the agent
@@ -44,9 +44,6 @@ import (
 const (
 	agentWSPath     = "/api/agent/ws"
 	agentEnrollPath = "/api/agent/enroll"
-
-	agentUnitName    = "gre-agent"
-	agentServiceUnit = "gre-agent.service"
 
 	agentDialTimeout     = 15 * time.Second
 	agentWelcomeTimeout  = 10 * time.Second // waiting for the controller welcome after hello
@@ -592,7 +589,7 @@ func (s *agentSession) sendHeartbeat() {
 func agentRun() int {
 	ident, ok := agentLoadIdentity()
 	if !ok {
-		fmt.Fprintf(os.Stderr, "agent: no enrollment found in %s — run `gre-panel agent enroll --server <url> --token <token>` first\n", infra.ConfigDir)
+		fmt.Fprintf(os.Stderr, "agent: no enrollment found in %s — run `quantum-agent enroll --server <url> --token <token>` first\n", infra.ConfigDir)
 		return 2
 	}
 	log.Printf("[agent] starting agent %s for %s (v%s)", ident.ID, agentWSURL(ident), panelVersion)
@@ -655,7 +652,7 @@ func agentEnroll(args []string) int {
 	*server = strings.TrimRight(strings.TrimSpace(*server), "/")
 	*token = strings.TrimSpace(*token)
 	if *server == "" || *token == "" {
-		fmt.Fprintln(os.Stderr, "usage: gre-panel agent enroll --server <url> --token <token> [--name <name>]")
+		fmt.Fprintln(os.Stderr, "usage: quantum-agent enroll --server <url> --token <token> [--name <name>]")
 		return 1
 	}
 	hostname, _ := os.Hostname()
@@ -706,7 +703,7 @@ func agentEnroll(args []string) int {
 	fmt.Printf("Agent ID:  %s\n", ident.ID)
 	fmt.Printf("Server:    %s\n", agentWSURL(ident))
 	fmt.Printf("State dir: %s\n", infra.ConfigDir)
-	fmt.Println("Next:      gre-panel agent install   (or run `gre-panel agent run` directly)")
+	fmt.Println("Next:      quantum-agent install   (or run `quantum-agent run` directly)")
 	fmt.Println("==================================================")
 	return 0
 }
@@ -735,20 +732,20 @@ func agentUnitContent(exe string) string {
 		"[Install]\nWantedBy=multi-user.target\n"
 }
 
-// agentInstall writes the gre-agent unit and enables it.
+// agentInstall writes the quantum-agent unit and enables it.
 // filepathAbs: tiny indirection so tests never depend on where the test
 // binary actually lives.
 var filepathAbs = filepath.Abs
 
 // --- CLI dispatch -----------------------------------------------------------
 
-// agentCmd is the `gre-panel agent` entry point, dispatched from main() as
-// `case "agent": os.Exit(agentCmd(os.Args[2:]))`. It scopes infra.ConfigDir from
-// GRE_PANEL_DIR before anything else, exactly like cliSetPassword.
+// agentCmd is the `quantum-agent` entry point for the enroll/run/install
+// subcommands, dispatched from Main. It scopes infra.ConfigDir from the
+// environment (QUANTUM_PANEL_DIR, legacy GRE_PANEL_DIR) before anything
+// else. The legacy word `agent` is still accepted as the first argument
+// (hidden alias) so pre-rename operator scripts keep working.
 func agentCmd(args []string) int {
-	if v := os.Getenv("GRE_PANEL_DIR"); v != "" {
-		infra.ConfigDir = v
-	}
+	applyEnvConfigDir()
 	if len(args) == 0 {
 		agentUsage()
 		return 1
@@ -777,7 +774,7 @@ func agentCmd(args []string) int {
 }
 
 func agentUsage() {
-	fmt.Fprint(os.Stderr, `usage: gre-panel agent <command>
+	fmt.Fprint(os.Stderr, `usage: quantum-agent <command>
   enroll --server <url> --token <token> [--name <name>]   enroll this endpoint with the controller
   run                                                     run the agent daemon
   install                                                 install and start the systemd unit
@@ -794,7 +791,7 @@ func agentUsage() {
 func agentStatusCmd() int {
 	ident, ok := agentLoadIdentity()
 	if !ok {
-		fmt.Fprintf(os.Stderr, "agent: not enrolled (no %s) — run `gre-panel agent enroll` first\n", agentIdentityPath())
+		fmt.Fprintf(os.Stderr, "agent: not enrolled (no %s) — run `quantum-agent enroll` first\n", agentIdentityPath())
 		return 1
 	}
 	st := agentLoadState()
@@ -843,6 +840,10 @@ func agentInstall() int {
 		fmt.Fprintf(os.Stderr, "agent: cannot write %s: %v\n", path, err)
 		return 1
 	}
+	// Retire a pre-rename unit on this host: stop and remove gre-agent so
+	// two daemons never run at once. The enrollment in infra.ConfigDir is
+	// untouched; the new unit is already written when this runs.
+	removeLegacyAgentUnit()
 	for _, args := range [][]string{{"daemon-reload"}, {"enable", "--now", agentUnitName}} {
 		if err := agentSystemctl(args...); err != nil {
 			fmt.Fprintln(os.Stderr, "agent:", err)
@@ -855,13 +856,26 @@ func agentInstall() int {
 
 // agentUninstall stops and removes the agent unit. It never touches the
 // quantum-matrix* units — tunnels keep running under their own units.
+// removeLegacyAgentUnit stops and removes a pre-rename gre-agent unit if
+// one is installed, so migrating to quantum-agent never runs two daemons.
+func removeLegacyAgentUnit() {
+	legacyPath := filepath.Join(agentUnitDir, legacyServiceUnit)
+	if _, err := os.Stat(legacyPath); err != nil {
+		return
+	}
+	_ = agentSystemctl("disable", "--now", legacyUnitName)
+	_ = os.Remove(legacyPath)
+}
+
 func agentUninstall() int {
 	_ = agentSystemctl("disable", "--now", agentUnitName)
+	_ = agentSystemctl("disable", "--now", legacyUnitName)
 	path := filepath.Join(agentUnitDir, agentServiceUnit)
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		fmt.Fprintf(os.Stderr, "agent: cannot remove %s: %v\n", path, err)
 		return 1
 	}
+	_ = os.Remove(filepath.Join(agentUnitDir, legacyServiceUnit))
 	if err := agentSystemctl("daemon-reload"); err != nil {
 		fmt.Fprintln(os.Stderr, "agent:", err)
 		return 1

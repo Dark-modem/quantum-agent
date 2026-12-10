@@ -2,8 +2,9 @@ package agent
 
 // cli_logs.go — `quantum-agent logs [lines] [-f]`: print this host's agent
 // service journal. Read-only: it starts nothing, stops nothing and writes
-// nothing. The unit keeps the legacy name gre-agent.service, which is the one
-// the installer and the binary's own install/uninstall commands use.
+// nothing. New installs run quantum-agent.service; a not-yet-migrated host
+// still runs gre-agent.service — resolveServiceUnit() picks the one that
+// exists (see service_unit.go).
 
 import (
 	"context"
@@ -14,7 +15,10 @@ import (
 	"time"
 )
 
-const agentLogUnit = "gre-agent"
+// agentLogUnit is no longer a constant: the unit is resolved per call so
+// a legacy install's journal stays readable. Kept as a var seam for tests
+// that pin the resolved name.
+var agentLogUnit = canonicalUnitName
 
 func cliAgentLogs(args []string) int {
 	lines := 200
@@ -36,7 +40,8 @@ func cliAgentLogs(args []string) int {
 		fmt.Fprintln(os.Stderr, "agent: logs: journalctl not found on this host")
 		return 1
 	}
-	jargs := []string{"-u", agentLogUnit, "-n", strconv.Itoa(lines), "--no-pager", "-o", "short-iso"}
+	unit := resolveServiceUnit()
+	jargs := []string{"-u", unit, "-n", strconv.Itoa(lines), "--no-pager", "-o", "short-iso"}
 	if follow {
 		jargs = append(jargs, "-f")
 		cmd := exec.Command("journalctl", jargs...)
@@ -57,7 +62,7 @@ func cliAgentLogs(args []string) int {
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
-			fmt.Fprintf(os.Stderr, "agent: no journal entries for %s yet\n", agentLogUnit)
+			fmt.Fprintf(os.Stderr, "agent: no journal entries for %s yet\n", unit)
 			return 0
 		}
 		fmt.Fprintln(os.Stderr, "agent: logs:", err)
