@@ -2432,36 +2432,20 @@ func ctEnsureBinary(ctx context.Context, p ctunnelParams) (string, error) {
 	if _, pinnedSHA, _, pinErr := p.ctArtifactPin(); pinErr == nil && engineCacheHit(ctBinDir(p.Version), pinnedSHA, []string{"ctunnel-engine"}) {
 		return ctBinDir(p.Version), nil
 	}
-	ident, ok := frpLoadIdentity()
-	if !ok || strings.TrimSpace(ident.Server) == "" {
-		return "", fmt.Errorf("ctunnel: no controller identity — cannot fetch engine artifact (fail closed)")
-	}
-	// Resolve the entry first so its Version can key the cache dir; the
-	// pinned triple stays the fallback (engineArtifactPin re-fetches and
-	// re-resolves — one extra manifest GET per install, none on a cache
-	// hit above; acceptable for a bounded, already-authenticated call).
+	// GitHub-direct: the agent fetches the artifact + detached .sig straight
+	// from the public cores repo. The panel only lists versions; it is never
+	// trusted for bytes or integrity.
 	version := strings.TrimSpace(p.Version)
-	if entries, merr := engineManifestGet(ctx, ident, ctunnelID, runtime.GOARCH); merr == nil {
-		if e, ok := engineResolveArtifact(entries, ctunnelID, runtime.GOARCH); ok && strings.TrimSpace(e.Version) != "" {
-			version = strings.TrimSpace(e.Version)
-		}
+	if version == "" {
+		version = ctPinnedVersion
 	}
-	name, sha256Hex, sigB64, viaManifest, err := engineArtifactPin(ctx, ident, ctunnelID,
-		func() (string, string, string, error) { return p.ctArtifactPin() })
+	body, sha256Hex, sigB64, err := coreGitHubDownload(ctx, ctunnelID, version, "linux", runtime.GOARCH)
 	if err != nil {
 		return "", err
-	}
-	downloadURL := frpArtifactURL(ident, name)
-	if viaManifest {
-		downloadURL = engineManifestFileURL(ident, name)
 	}
 	dir := ctBinDir(version)
 	if engineCacheHit(dir, sha256Hex, []string{"ctunnel-engine"}) {
 		return dir, nil
-	}
-	body, err := frpFetchArtifact(ctx, downloadURL)
-	if err != nil {
-		return "", err
 	}
 	if err := engine.VerifyArtifact(body, sha256Hex, sigB64, key); err != nil {
 		return "", err
