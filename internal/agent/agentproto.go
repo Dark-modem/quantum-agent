@@ -86,6 +86,8 @@ type (
 	agentStateReport    = protocol.StateReport
 	agentResourceReport = protocol.ResourceReport
 	agentListenPort     = protocol.ListenPort
+	agentEstablishedTCPReport = protocol.EstablishedTCP
+	agentEstablishedTCPPort   = protocol.EstablishedTCPPort
 	agentMatrixStatus   = protocol.MatrixStatus
 	agentPeerPing       = protocol.PeerPing
 	agentTunnelHealth   = protocol.TunnelHealth
