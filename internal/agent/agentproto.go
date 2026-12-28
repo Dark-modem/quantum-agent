@@ -79,7 +79,33 @@ var (
 
 // Envelope and payload types (identical types, not copies).
 type (
-	agentEnvelope             = protocol.Envelope	agentHello                = protocol.Hello	agentWelcome              = protocol.Welcome	agentHeartbeat            = protocol.Heartbeat	agentStateReport          = protocol.StateReport	agentResourceReport       = protocol.ResourceReport	agentListenPort           = protocol.ListenPort	agentEstablishedTCPReport = protocol.EstablishedTCP	agentEstablishedTCPPort   = protocol.EstablishedTCPPort	agentMatrixStatus         = protocol.MatrixStatus	agentPeerPing             = protocol.PeerPing	agentTunnelHealth         = protocol.TunnelHealth	agentTrafficReport        = protocol.TrafficReport	agentIfaceCounters        = protocol.IfaceCounters	agentNodeDetect           = protocol.NodeDetect	agentUpdateRequest        = protocol.UpdateRequest	agentUpdateProgress       = protocol.UpdateProgress	agentDesired              = protocol.Desired	agentDesiredMatrix        = protocol.DesiredMatrix	agentDesiredHub           = protocol.DesiredHub	agentAck                  = protocol.Ack	agentCommand              = protocol.Command	agentCommandResult        = protocol.CommandResult	agentRegisterMsg          = protocol.RegisterMsg	agentRegisterResult       = protocol.RegisterResult	agentErrorMsg             = protocol.ErrorMsg)
+	agentEnvelope             = protocol.Envelope
+	agentHello                = protocol.Hello
+	agentWelcome              = protocol.Welcome
+	agentHeartbeat            = protocol.Heartbeat
+	agentStateReport          = protocol.StateReport
+	agentResourceReport       = protocol.ResourceReport
+	agentListenPort           = protocol.ListenPort
+	agentEstablishedTCPReport = protocol.EstablishedTCP
+	agentEstablishedTCPPort   = protocol.EstablishedTCPPort
+	agentMatrixStatus         = protocol.MatrixStatus
+	agentPeerPing             = protocol.PeerPing
+	agentTunnelHealth         = protocol.TunnelHealth
+	agentTrafficReport        = protocol.TrafficReport
+	agentIfaceCounters        = protocol.IfaceCounters
+	agentNodeDetect           = protocol.NodeDetect
+	agentUpdateRequest        = protocol.UpdateRequest
+	agentUpdateProgress       = protocol.UpdateProgress
+	agentDesired              = protocol.Desired
+	agentDesiredMatrix        = protocol.DesiredMatrix
+	agentDesiredHub           = protocol.DesiredHub
+	agentAck                  = protocol.Ack
+	agentCommand              = protocol.Command
+	agentCommandResult        = protocol.CommandResult
+	agentRegisterMsg          = protocol.RegisterMsg
+	agentRegisterResult       = protocol.RegisterResult
+	agentErrorMsg             = protocol.ErrorMsg
+)
 
 // agentProtoMismatchError is the protocol's version-mismatch error.
 type agentProtoMismatchError = protocol.ProtoMismatchError
