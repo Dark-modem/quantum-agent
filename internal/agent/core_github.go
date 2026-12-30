@@ -129,5 +129,3 @@ func coreGitHubDownloadToFile(ctx context.Context, core, version, goos, goarch, 
 	}
 	return os.WriteFile(path, body, 0o600)
 }
-
-

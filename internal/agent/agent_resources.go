@@ -42,6 +42,7 @@ func agentCollectResources() *agentResourceReport {
 	r.UptimeS = agentReadUptime()
 	r.Virt = agentDetectVirt()
 	r.Listening = agentListeningPorts()
+	r.EstablishedTCP = agentEstablishedTCP(r.Listening)
 	return r
 }
 
