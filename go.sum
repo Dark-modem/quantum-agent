@@ -4,5 +4,5 @@ github.com/Dark-modem/quantum-protocol v0.0.0-20261119230114-b663ea58ca88 h1:dkR
 github.com/Dark-modem/quantum-protocol v0.0.0-20261119230114-b663ea58ca88/go.mod h1:HQhGZms5tAyPOLVfcnaF4+mJf91sIYePXz4jR2zj3L0=
 github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
 github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
-github.com/Dark-modem/quantum-protocol v0.0.0-20261228125005-9d0e9e196f86 h1:2vVzwvvdxsqjcWSb2rIbD9fyuRuZqkKSAfgYhGfHSCM=
-github.com/Dark-modem/quantum-protocol v0.0.0-20261228125005-9d0e9e196f86/go.mod h1:HQhGZms5tAyPOLVfcnaF4+mJf91sIYePXz4jR2zj3L0=
+github.com/Dark-modem/quantum-protocol v0.0.0-20261230091251-128cfb572510 h1:qgBtwVseMN1oImkE05+jp6Afwj580OUf0SUhEC+ZI9I=
+github.com/Dark-modem/quantum-protocol v0.0.0-20261230091251-128cfb572510/go.mod h1:HQhGZms5tAyPOLVfcnaF4+mJf91sIYePXz4jR2zj3L0=
